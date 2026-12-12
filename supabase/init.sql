@@ -325,13 +325,14 @@ begin
     );
   end if;
 
-  -- 2) 拒绝携带任何 PostgREST URL 外层过滤/投影/排序/分页子句（如 ?or=...like.*\ 或 ?select=...::int），
+  -- 2) 拒绝携带任何 PostgREST URL 外层过滤/JSON投影/类型强转/排序/分页子句（如 ?or=...like.*\ 或 ?select=...::int），
   --    阻断利用外层 SQL 运行时异常（22025/22P02）回滚失败计数事务及构造布尔神谕
-  if strpos(lower(v_query), 'pgrst_source') > 0 then
-    v_outer := coalesce(substring(v_query from '(?is)\mpgrst_scalar"?\s*\)\s*(select\s+.*)$'), '');
+  if strpos(lower(v_query), 'pgrst_scalar') > 0 then
+    v_outer := coalesce(substring(v_query from '(?is)\mpgrst_scalar"?(.*)$'), '');
     if v_outer = ''
        or v_outer ~* '\m(where|order|limit|offset|like|ilike|similar)\M'
-       or v_outer !~* 'from\s*\(\s*select\s+"?[^")\s]+"?\.\*\s+from\s+"?pgrst_source"?(\s+as\s+"?[^")\s]+"?)?\s*\)\s*(as\s+)?"?_postgrest_t"?\s*;?\s*$' then
+       or v_outer ~ '(->>?\s*''|#>)'
+       or v_outer ~* '::\s*(int|smallint|numeric|decimal|real|float|double|bool|uuid|date|time|inet|bytea)' then
       return jsonb_build_object(
         'ok', false,
         'error', 'BAD_REQUEST',
