@@ -3,11 +3,14 @@
 
   const SESSION_KEY = 'gamebridge.admin.session.v1';
   const REFRESH_LOCK_KEY = 'gamebridge.admin.refresh.lock.v1';
+  const ADMIN_CHANNEL_NAME = 'gamebridge.admin.session.v1';
+  const ADMIN_PULSE_KEY = 'gamebridge.admin.pulse.v1';
   const VISITOR_TOKEN_LOCAL_KEY = 'gamebridge.visitor.token.v1';
   const VISITOR_TOKEN_SESSION_KEY = 'gamebridge.visitor.token.session.v1';
   const LEGACY_PASSCODE_KEYS = ['gamebridge.visitor.code.v1', 'gamebridge.visitor.code.session.v1'];
   const MAX_PERSIST_SECONDS = 7 * 24 * 3600;
   const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+  const REQUEST_TIMEOUT_MS = 15000;
   const MAX_IMAGE_PIXELS = 40 * 1000 * 1000;
 
   class ApiError extends Error {
@@ -70,12 +73,18 @@
   let pendingConfirmAction = null;
   let refreshInFlight = null;
   let idleLogoutInFlight = false;
+  let sessionEpoch = 0;
+  let sessionStartedAt = 0;
   let lastAdminActivityAt = Date.now();
+  let lastActivityBroadcastAt = 0;
+  let lastPulseReadAt = 0;
+  let adminChannel = null;
   let detailContactRevealed = false;
   let detailLoadSeq = 0;
   let toastTimer = null;
   let searchTimer = null;
   let lastFocus = null;
+  const tabId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   const detailCache = new Map();
 
   const $ = (id) => document.getElementById(id);
@@ -285,6 +294,74 @@
 
   /* -------------------- Supabase HTTP Client -------------------- */
 
+  function broadcastAdmin(message) {
+    const packet = JSON.stringify({
+      ...message,
+      sender: tabId,
+      nonce: Math.random().toString(36).slice(2)
+    });
+    try {
+      adminChannel?.postMessage(packet);
+    } catch {
+      /* ignore */
+    }
+    try {
+      localStorage.setItem(ADMIN_PULSE_KEY, packet);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function handleAdminPacket(raw) {
+    if (!raw) return;
+    let msg;
+    try {
+      msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch {
+      return;
+    }
+    if (!msg || msg.sender === tabId) return;
+    if (msg.type === 'activity' && Number(msg.at) > lastAdminActivityAt) {
+      lastAdminActivityAt = Number(msg.at);
+      return;
+    }
+    if (msg.type === 'logout' && isAdmin && Number(msg.at) >= sessionStartedAt - 1000) {
+      resetAdminLocalState();
+      restoreVisitorOrGate().then(() => showToast('管理员账号已在其他标签页退出'));
+    }
+  }
+
+  function syncSharedActivity() {
+    const now = Date.now();
+    if (now - lastPulseReadAt < 2000) return;
+    lastPulseReadAt = now;
+    try {
+      const raw = localStorage.getItem(ADMIN_PULSE_KEY);
+      if (!raw) return;
+      const msg = JSON.parse(raw);
+      if (msg?.type === 'activity' && Number(msg.at) > lastAdminActivityAt) {
+        lastAdminActivityAt = Number(msg.at);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        throw new ApiError('请求超时，请检查网络后重试', { isNetwork: true, code: 'TIMEOUT' });
+      }
+      throw new ApiError('网络连接失败，请检查网络后重试', { isNetwork: true });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   function isAdminIdleExpired() {
     return isAdmin && Date.now() - lastAdminActivityAt > IDLE_TIMEOUT_MS;
   }
@@ -321,26 +398,29 @@
   async function refreshAdminSession(session) {
     if (!session?.refresh_token) return null;
     if (refreshInFlight) return refreshInFlight;
+    const epoch = sessionEpoch;
 
     refreshInFlight = withCrossTabRefreshLock(async () => {
+      if (epoch !== sessionEpoch) {
+        throw new ApiError('管理员会话已退出', { status: 401, code: 'SIGNED_OUT' });
+      }
       const latest = readSession();
       const now = Math.floor(Date.now() / 1000);
       if (latest && latest.refresh_token !== session.refresh_token && latest.expires_at - now > 60) {
         return latest;
       }
       const target = latest || session;
-      let res;
-      try {
-        res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
-          method: 'POST',
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({ refresh_token: target.refresh_token })
-        });
-      } catch {
-        throw new ApiError('网络连接失败，无法刷新登录状态，请检查网络后重试', { isNetwork: true });
+      const res = await fetchWithTimeout(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ refresh_token: target.refresh_token })
+      });
+
+      if (epoch !== sessionEpoch) {
+        throw new ApiError('管理员会话已退出', { status: 401, code: 'SIGNED_OUT' });
       }
 
       if (res.status === 400 || res.status === 401 || res.status === 403) {
@@ -354,6 +434,9 @@
       const next = await res.json().catch(() => null);
       if (!next?.access_token || !next?.refresh_token) {
         throw new ApiError('认证服务返回异常，请稍后重试', { status: res.status });
+      }
+      if (epoch !== sessionEpoch) {
+        throw new ApiError('管理员会话已退出', { status: 401, code: 'SIGNED_OUT' });
       }
       writeSession(next, Boolean(target.persisted));
       return readSession();
@@ -395,15 +478,11 @@
       if (body !== undefined) headers['Content-Type'] = 'application/json';
       if (prefer) headers.Prefer = prefer;
 
-      try {
-        return await fetch(`${SUPABASE_URL}${path}`, {
-          method,
-          headers,
-          body: body !== undefined ? JSON.stringify(body) : undefined
-        });
-      } catch {
-        throw new ApiError('网络连接失败，请检查网络后重试', { isNetwork: true });
-      }
+      return fetchWithTimeout(`${SUPABASE_URL}${path}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined
+      });
     };
 
     let bearer = useAdminAuth ? await getAuthBearer(false) : '';
@@ -456,40 +535,55 @@
     if (!isConfigured()) {
       throw new ApiError('尚未配置 SUPABASE_URL 与 SUPABASE_ANON_KEY，请先完成 config.js 配置');
     }
-    let res;
-    try {
-      res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
-        method: 'POST',
-        headers: {
-          apikey: SUPABASE_ANON_KEY,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ email, password })
-      });
-    } catch {
-      throw new ApiError('网络连接失败，请检查网络后重试', { isNetwork: true });
-    }
+    const res = await fetchWithTimeout(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ email, password })
+    });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const msg = data?.msg || data?.error_description || data?.message || '登录失败';
       throw new ApiError(translateErrorMessage(msg), { status: res.status, code: String(data?.error || '') });
     }
+    sessionEpoch += 1;
     writeSession(data, Boolean(persist));
     lastAdminActivityAt = Date.now();
+    sessionStartedAt = lastAdminActivityAt;
+    broadcastAdmin({ type: 'activity', at: lastAdminActivityAt });
     return data;
   }
 
   function resetAdminLocalState() {
+    sessionEpoch += 1;
+    detailLoadSeq += 1;
+    currentDetailId = '';
+    detailContactRevealed = false;
+    sessionStartedAt = 0;
     writeSession(null);
     isAdmin = false;
     adminEmail = '';
     adminStatusFilter = 'all';
+    records = [];
+    unlocked = false;
     editorCoverDraft = '';
     editorCoverThumbDraft = '';
+    settingsQrDraft = '';
     detailCache.clear();
     ['editorOverlay', 'settingsOverlay', 'confirmOverlay', 'loginOverlay'].forEach((id) => {
       if (!$(id).hidden) closeOverlay(id);
     });
+    $('editorForm').reset();
+    $('settingsForm').reset();
+    syncCoverPreviewUI();
+    syncQrPreviewUI();
+    $('detailContent').innerHTML = '';
+    $('detailAdminActions').innerHTML = '';
+    $('cards').innerHTML = '';
+    syncChromeState();
+    showGateView();
   }
 
   async function restoreVisitorOrGate() {
@@ -525,14 +619,15 @@
     const session = readSession();
     const bearer = session?.access_token || '';
     resetAdminLocalState();
+    broadcastAdmin({ type: 'logout', at: Date.now() });
     if (bearer && isConfigured()) {
-      fetch(`${SUPABASE_URL}/auth/v1/logout`, {
+      fetchWithTimeout(`${SUPABASE_URL}/auth/v1/logout`, {
         method: 'POST',
         headers: {
           apikey: SUPABASE_ANON_KEY,
           Authorization: `Bearer ${bearer}`
         }
-      }).catch(() => {});
+      }, 5000).catch(() => {});
     }
     await restoreVisitorOrGate();
     if (!silent) showToast('已退出管理员模式');
@@ -574,6 +669,7 @@
 
   function applyPortalPayload(data, { remember = false } = {}) {
     isAdmin = Boolean(data.is_admin);
+    if (isAdmin && !sessionStartedAt) sessionStartedAt = Date.now();
     const session = readSession();
     adminEmail = isAdmin ? (session?.email || '') : '';
     if (!isAdmin && typeof data.visitor_token === 'string' && data.visitor_token) {
@@ -659,10 +755,15 @@
 
   async function loadFullOpportunity(id, { force = false } = {}) {
     if (!force && detailCache.has(id)) return detailCache.get(id);
+    const wasAdmin = isAdmin;
+    const epoch = sessionEpoch;
 
     let full = null;
-    if (isAdmin) {
+    if (wasAdmin) {
       const rows = await supabaseRequest(`/rest/v1/opportunities?id=eq.${encodeURIComponent(id)}&select=*`);
+      if (!isAdmin || epoch !== sessionEpoch) {
+        throw new ApiError('已退出管理模式', { status: 401, code: 'SIGNED_OUT' });
+      }
       if (!Array.isArray(rows) || !rows[0]) {
         throw new ApiError('记录不存在或当前账号已无管理员权限，请重新登录', { status: 403, code: 'RLS_BLOCKED' });
       }
@@ -678,6 +779,9 @@
       } catch (err) {
         if (err instanceof ApiError && err.code === 'PGRST202') return null;
         throw err;
+      }
+      if (isAdmin !== wasAdmin || epoch !== sessionEpoch) {
+        throw new ApiError('会话状态已变更，请重新打开', { code: 'STALE_REQUEST' });
       }
       if (!result?.ok || !result.opportunity) {
         if (result?.error === 'INVALID_CODE') {
@@ -1799,16 +1903,27 @@
       if (event.target === $('lightbox')) closeLightbox();
     });
 
-    // 管理员 30 分钟空闲自动登出保护（先检测是否已超时再刷新时间，杜绝休眠唤醒后首次点击绕过）
+    // 管理员 30 分钟空闲自动登出保护（跨标签共享活跃时间与登出广播，兼容 sessionStorage 隔离模式）
+    if ('BroadcastChannel' in window) {
+      adminChannel = new BroadcastChannel(ADMIN_CHANNEL_NAME);
+      adminChannel.addEventListener('message', (event) => handleAdminPacket(event.data));
+    }
     const markActivity = () => {
       if (!isAdmin) return;
+      syncSharedActivity();
       if (isAdminIdleExpired()) {
         void handleIdleLogout();
         return;
       }
       lastAdminActivityAt = Date.now();
+      if (lastAdminActivityAt - lastActivityBroadcastAt > 10000) {
+        lastActivityBroadcastAt = lastAdminActivityAt;
+        broadcastAdmin({ type: 'activity', at: lastAdminActivityAt });
+      }
     };
     const checkIdleLogout = () => {
+      lastPulseReadAt = 0;
+      syncSharedActivity();
       if (isAdminIdleExpired()) void handleIdleLogout();
     };
     ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach((type) => {
@@ -1819,6 +1934,10 @@
     });
     window.addEventListener('pageshow', checkIdleLogout);
     window.addEventListener('storage', (event) => {
+      if (event.key === ADMIN_PULSE_KEY && event.newValue) {
+        handleAdminPacket(event.newValue);
+        return;
+      }
       if (event.key === SESSION_KEY && !event.newValue && isAdmin) {
         resetAdminLocalState();
         restoreVisitorOrGate().then(() => showToast('管理员账号已在其他标签页退出'));

@@ -13,11 +13,17 @@ alter table public.private_settings
 alter table public.private_settings
   add column if not exists code_version text not null default encode(gen_random_bytes(8), 'hex');
 
--- 1.2 限流表：新增单 IP 成功请求配额字段与过期清理索引
+-- 1.2 限流表：列表与详情独立成功配额字段（防止校园网 NAT 互相挤占）与过期清理索引
 alter table public.access_attempt_logs
-  add column if not exists request_count int not null default 0;
+  add column if not exists list_count int not null default 0;
 alter table public.access_attempt_logs
-  add column if not exists request_window_start timestamptz not null default now();
+  add column if not exists list_window_start timestamptz not null default now();
+alter table public.access_attempt_logs
+  add column if not exists detail_count int not null default 0;
+alter table public.access_attempt_logs
+  add column if not exists detail_window_start timestamptz not null default now();
+alter table public.access_attempt_logs drop column if exists request_count;
+alter table public.access_attempt_logs drop column if exists request_window_start;
 create index if not exists idx_access_attempt_logs_window_start
   on public.access_attempt_logs (window_start);
 
@@ -175,9 +181,18 @@ declare
   v_row public.access_attempt_logs%rowtype;
   v_global public.access_attempt_logs%rowtype;
   v_now timestamptz := now();
-  v_limit int := case when p_scope = 'detail' then 80 else 300 end;
+  v_limit int := case when p_scope = 'detail' then 120 else 40 end;
   v_ttl int := case when p_remember then 604800 else 43200 end;
 begin
+  -- 入口最顶部拒绝一切非 POST 请求：阻断 HEAD/GET 在 PostgREST 只读事务中跑哈希后因写入回滚而不计数的 DoS 绕过
+  if v_method <> 'POST' then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'METHOD_NOT_ALLOWED',
+      'message', '仅支持通过平台页面提交请求'
+    );
+  end if;
+
   select access_code_hash, visitor_secret, code_version
     into v_expected_hash, v_secret, v_version
   from public.private_settings
@@ -207,35 +222,36 @@ begin
     );
   end if;
 
-  -- 禁止通过 GET URL 查询串提交明文群号，防止泄露到代理/浏览器历史日志
-  if v_method = 'GET' and coalesce(p_access_code, '') <> '' then
-    return jsonb_build_object(
-      'ok', false,
-      'error', 'METHOD_NOT_ALLOWED',
-      'message', '请通过平台页面输入群号验证，不要在链接中携带群号'
-    );
-  end if;
-
   v_ip_hash := public.client_ip_hash();
 
   -- 5% 概率抽样清理过期记录，避免每次请求都执行 DELETE 造成写放大与锁竞争
   if random() < 0.05 then
     delete from public.access_attempt_logs
     where window_start < v_now - interval '15 minutes'
-      and request_window_start < v_now - interval '15 minutes';
+      and list_window_start < v_now - interval '15 minutes'
+      and detail_window_start < v_now - interval '15 minutes';
   end if;
 
-  -- 单 IP 成功请求吞吐上限（列表 300 次/5 分钟、详情 80 次/5 分钟，防单点爬虫拖垮免费配额）
+  -- 单 IP 独立成功配额：列表全量拉取收紧至 40 次/5 分钟（防刷爆免费出站流量），详情 120 次/5 分钟（兼容宿舍/课堂共享 NAT 集中浏览）
   select * into v_row
   from public.access_attempt_logs
   where ip_hash = v_ip_hash;
 
-  if found and v_row.request_window_start > v_now - interval '5 minutes' and v_row.request_count >= v_limit then
+  if found and p_scope = 'detail' and v_row.detail_window_start > v_now - interval '5 minutes' and v_row.detail_count >= v_limit then
     return jsonb_build_object(
       'ok', false,
       'error', 'TOO_MANY_REQUESTS',
-      'message', '当前网络请求过于频繁，请稍后再试',
-      'retry_after', greatest(1, ceil(extract(epoch from (v_row.request_window_start + interval '5 minutes' - v_now)))::int)
+      'message', '当前网络浏览详情过于频繁，请稍后再试',
+      'retry_after', greatest(1, ceil(extract(epoch from (v_row.detail_window_start + interval '5 minutes' - v_now)))::int)
+    );
+  end if;
+
+  if found and p_scope <> 'detail' and v_row.list_window_start > v_now - interval '5 minutes' and v_row.list_count >= v_limit then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'TOO_MANY_REQUESTS',
+      'message', '当前网络刷新列表过于频繁，请稍后再试',
+      'retry_after', greatest(1, ceil(extract(epoch from (v_row.list_window_start + interval '5 minutes' - v_now)))::int)
     );
   end if;
 
@@ -277,17 +293,31 @@ begin
 
   -- 3) 验证通过：在失败锁定判断之前放行，彻底消除攻击者恶意触发 __global__ 导致的全站 DoS
   if v_token_valid or v_code_matched then
-    insert into public.access_attempt_logs (ip_hash, failed_count, window_start, request_count, request_window_start)
-    values (v_ip_hash, 0, v_now, 1, v_now)
+    insert into public.access_attempt_logs (ip_hash, failed_count, window_start, list_count, list_window_start, detail_count, detail_window_start)
+    values (
+      v_ip_hash, 0, v_now,
+      case when p_scope = 'detail' then 0 else 1 end, v_now,
+      case when p_scope = 'detail' then 1 else 0 end, v_now
+    )
     on conflict (ip_hash) do update
       set failed_count = 0,
-          request_count = case
-            when public.access_attempt_logs.request_window_start < v_now - interval '5 minutes' then 1
-            else public.access_attempt_logs.request_count + 1
+          list_count = case
+            when p_scope = 'detail' then public.access_attempt_logs.list_count
+            when public.access_attempt_logs.list_window_start < v_now - interval '5 minutes' then 1
+            else public.access_attempt_logs.list_count + 1
           end,
-          request_window_start = case
-            when public.access_attempt_logs.request_window_start < v_now - interval '5 minutes' then v_now
-            else public.access_attempt_logs.request_window_start
+          list_window_start = case
+            when p_scope <> 'detail' and public.access_attempt_logs.list_window_start < v_now - interval '5 minutes' then v_now
+            else public.access_attempt_logs.list_window_start
+          end,
+          detail_count = case
+            when p_scope <> 'detail' then public.access_attempt_logs.detail_count
+            when public.access_attempt_logs.detail_window_start < v_now - interval '5 minutes' then 1
+            else public.access_attempt_logs.detail_count + 1
+          end,
+          detail_window_start = case
+            when p_scope = 'detail' and public.access_attempt_logs.detail_window_start < v_now - interval '5 minutes' then v_now
+            else public.access_attempt_logs.detail_window_start
           end;
 
     select to_jsonb(s) into v_settings
@@ -301,7 +331,10 @@ begin
       'ok', true,
       'is_admin', false,
       'access_code_configured', true,
-      'visitor_token', public.mint_visitor_token(v_secret, v_version, v_ttl),
+      'visitor_token', case
+        when p_scope = 'detail' and v_token_valid then null
+        else public.mint_visitor_token(v_secret, v_version, v_ttl)
+      end,
       'settings', coalesce(v_settings, '{}'::jsonb)
     );
   end if;
@@ -351,8 +384,8 @@ begin
           else public.access_attempt_logs.window_start
         end;
 
-  insert into public.access_attempt_logs (ip_hash, failed_count, window_start, request_count, request_window_start)
-  values (v_ip_hash, 1, v_now, 0, v_now)
+  insert into public.access_attempt_logs (ip_hash, failed_count, window_start)
+  values (v_ip_hash, 1, v_now)
   on conflict (ip_hash) do update
     set failed_count = case
           when public.access_attempt_logs.window_start < v_now - interval '5 minutes' then 1
@@ -611,7 +644,7 @@ grant execute on function public.admin_update_access_code(text) to authenticated
 -- 确保表级权限保持收紧
 revoke all on public.private_settings from anon, authenticated;
 revoke all on public.access_attempt_logs from anon, authenticated;
-revoke all on public.admin_users from anon;
+revoke all on public.admin_users from anon, authenticated;
 revoke all on public.opportunities from anon;
 revoke all on public.site_settings from anon;
 grant select on public.admin_users to authenticated;
