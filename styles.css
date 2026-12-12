@@ -77,6 +77,18 @@ button:disabled {
   display: none !important;
 }
 
+.sr-only {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 svg {
   width: 20px;
   height: 20px;
@@ -814,6 +826,27 @@ main {
 
 .copy-btn:hover {
   background: oklch(0.89 0.04 150);
+}
+
+.copy-btn.ghost {
+  margin-left: 0;
+  min-width: 52px;
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.copy-btn.ghost:hover {
+  background: var(--canvas);
+  color: var(--ink);
+}
+
+.copy-field-btns {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
 }
 
 .card-admin-bar {

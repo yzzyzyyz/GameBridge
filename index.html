@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="strict-origin-when-cross-origin">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https:; connect-src 'self' https://fnfkmmwhranqvwrtdhgq.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://fnfkmmwhranqvwrtdhgq.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';">
 <meta name="theme-color" content="#f5f7f6">
 <title>GameBridge · 南哪游戏设计内推平台</title>
 <link rel="stylesheet" href="./styles.css">
@@ -50,8 +51,8 @@
             <input id="gateCodeInput" name="accessCode" type="text" inputmode="numeric" autocomplete="off" required placeholder="请输入社团 QQ 群号">
           </div>
           <label class="remember-row">
-            <input id="gateRemember" type="checkbox" checked>
-            <span>在此设备记住验证状态</span>
+            <input id="gateRemember" type="checkbox">
+            <span>在此私人设备记住验证状态（公共电脑请勿勾选）</span>
           </label>
           <div class="alert-box error" id="gateError" hidden></div>
           <button class="btn primary full-width" type="submit" id="gateSubmitBtn">验证并进入</button>
@@ -269,12 +270,16 @@
         <div class="form-grid">
           <div class="field">
             <label for="loginEmail">管理员邮箱</label>
-            <input id="loginEmail" name="email" type="email" required autocomplete="username" placeholder="admin@example.com">
+            <input id="loginEmail" name="email" type="email" required maxlength="254" autocomplete="username" placeholder="admin@example.com">
           </div>
           <div class="field">
             <label for="loginPassword">密码</label>
-            <input id="loginPassword" name="password" type="password" required autocomplete="current-password" placeholder="输入管理员密码">
+            <input id="loginPassword" name="password" type="password" required maxlength="256" autocomplete="current-password" placeholder="输入管理员密码">
           </div>
+          <label class="remember-row">
+            <input id="loginPersist" type="checkbox">
+            <span>在此私人设备保持登录 7 天（公共电脑请勿勾选）</span>
+          </label>
           <div class="alert-box error" id="loginError" hidden></div>
         </div>
       </div>

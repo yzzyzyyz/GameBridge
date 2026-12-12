@@ -4,6 +4,8 @@
   const SESSION_KEY = 'gamebridge.admin.session.v1';
   const PASSCODE_LOCAL_KEY = 'gamebridge.visitor.code.v1';
   const PASSCODE_SESSION_KEY = 'gamebridge.visitor.code.session.v1';
+  const MAX_PERSIST_SECONDS = 7 * 24 * 3600;
+  const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 
   const BASE_GROUPS = {
     companyType: { title: '公司类型', options: ['游戏研发', '游戏发行', '独立工作室', '平台与服务'] },
@@ -36,6 +38,9 @@
   let editorCoverDraft = '';
   let settingsQrDraft = '';
   let pendingConfirmAction = null;
+  let refreshInFlight = null;
+  let lastAdminActivityAt = Date.now();
+  let detailContactRevealed = false;
   let toastTimer = null;
   let searchTimer = null;
   let lastFocus = null;
@@ -55,9 +60,37 @@
   function safeImageSrc(value) {
     const str = String(value || '').trim();
     if (!str) return '';
+    // 仅允许本地 Canvas 重编码后的安全 Base64 图片，禁止第三方外链以防访客真实 IP 泄露
     if (/^data:image\/(webp|png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(str)) return str;
-    if (/^https:\/\/[^\s"'<>]+$/.test(str)) return str;
     return '';
+  }
+
+  function maskEmail(email) {
+    const raw = String(email || '').trim();
+    const at = raw.indexOf('@');
+    if (at <= 0) return '';
+    const local = raw.slice(0, at);
+    const domain = raw.slice(at);
+    const prefix = local.slice(0, Math.min(2, local.length));
+    return `${prefix}***${domain}`;
+  }
+
+  function maskContact(contact) {
+    const raw = String(contact || '').trim();
+    if (!raw) return '';
+    const sepMatch = raw.match(/^([^:：]{1,8}[:：]\s*)(.+)$/);
+    const prefix = sepMatch ? sepMatch[1] : '';
+    const body = sepMatch ? sepMatch[2].trim() : raw;
+    if (body.includes('@')) {
+      return prefix + maskEmail(body);
+    }
+    if (body.length <= 3) {
+      return `${prefix}${body.slice(0, 1)}***`;
+    }
+    if (body.length <= 6) {
+      return `${prefix}${body.slice(0, 2)}***${body.slice(-1)}`;
+    }
+    return `${prefix}${body.slice(0, 2)}****${body.slice(-2)}`;
   }
 
   function isConfigured() {
@@ -87,8 +120,8 @@
     } catch {
       const area = document.createElement('textarea');
       area.value = value;
+      area.className = 'sr-only';
       area.setAttribute('readonly', '');
-      area.hidden = false;
       document.body.appendChild(area);
       area.select();
       document.execCommand('copy');
@@ -101,28 +134,59 @@
 
   function readSession() {
     try {
-      const parsed = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
-      if (parsed && parsed.access_token && parsed.refresh_token) return parsed;
+      const fromSession = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null');
+      if (fromSession && fromSession.access_token && fromSession.refresh_token) {
+        return { ...fromSession, persisted: false };
+      }
+      const fromLocal = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
+      if (fromLocal && fromLocal.access_token && fromLocal.refresh_token) {
+        const now = Math.floor(Date.now() / 1000);
+        if (fromLocal.persisted_until && now > fromLocal.persisted_until) {
+          localStorage.removeItem(SESSION_KEY);
+          return null;
+        }
+        return { ...fromLocal, persisted: true };
+      }
     } catch {
       /* ignore */
     }
     return null;
   }
 
-  function writeSession(session) {
+  function writeSession(session, persistOption) {
     try {
       if (!session) {
+        sessionStorage.removeItem(SESSION_KEY);
         localStorage.removeItem(SESSION_KEY);
         return;
       }
+      const existing = readSession();
+      const shouldPersist = typeof persistOption === 'boolean'
+        ? persistOption
+        : Boolean(existing?.persisted);
+      const now = Math.floor(Date.now() / 1000);
       const expiresAt = session.expires_at
-        || (Math.floor(Date.now() / 1000) + Number(session.expires_in || 3600));
-      localStorage.setItem(SESSION_KEY, JSON.stringify({
+        || (now + Number(session.expires_in || 3600));
+      const persistedUntil = shouldPersist
+        ? (existing?.persisted_until || (now + MAX_PERSIST_SECONDS))
+        : 0;
+
+      const record = JSON.stringify({
         access_token: session.access_token,
         refresh_token: session.refresh_token,
         expires_at: expiresAt,
-        email: session.user?.email || session.email || ''
-      }));
+        email: session.user?.email || session.email || existing?.email || '',
+        persisted: shouldPersist,
+        persisted_until: persistedUntil
+      });
+
+      if (shouldPersist) {
+        localStorage.setItem(SESSION_KEY, record);
+        sessionStorage.removeItem(SESSION_KEY);
+      } else {
+        sessionStorage.setItem(SESSION_KEY, record);
+        localStorage.removeItem(SESSION_KEY);
+      }
     } catch {
       /* ignore */
     }
@@ -165,21 +229,33 @@
 
   async function refreshAdminSession(session) {
     if (!session?.refresh_token) return null;
-    const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
-      method: 'POST',
-      headers: {
-        apikey: SUPABASE_ANON_KEY,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ refresh_token: session.refresh_token })
-    });
-    if (!res.ok) {
-      writeSession(null);
-      return null;
-    }
-    const next = await res.json();
-    writeSession(next);
-    return readSession();
+    if (refreshInFlight) return refreshInFlight;
+
+    refreshInFlight = (async () => {
+      try {
+        const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+          method: 'POST',
+          headers: {
+            apikey: SUPABASE_ANON_KEY,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ refresh_token: session.refresh_token })
+        });
+        if (!res.ok) {
+          writeSession(null);
+          return null;
+        }
+        const next = await res.json();
+        writeSession(next);
+        return readSession();
+      } catch {
+        return null;
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+
+    return refreshInFlight;
   }
 
   async function getAuthBearer(forceRefresh = false) {
@@ -252,7 +328,7 @@
     return text;
   }
 
-  async function adminSignIn(email, password) {
+  async function adminSignIn(email, password, persist = false) {
     if (!isConfigured()) {
       throw new Error('尚未配置 SUPABASE_URL 与 SUPABASE_ANON_KEY，请先完成 config.js 配置');
     }
@@ -269,7 +345,8 @@
       const msg = data?.msg || data?.error_description || data?.message || '登录失败';
       throw new Error(translateErrorMessage(msg));
     }
-    writeSession(data);
+    writeSession(data, Boolean(persist));
+    lastAdminActivityAt = Date.now();
     return data;
   }
 
@@ -454,6 +531,9 @@
 
   function closeOverlay(id) {
     $(id).hidden = true;
+    if (id === 'loginOverlay') {
+      $('loginPassword').value = '';
+    }
     syncBodyModalClass();
     lastFocus?.focus?.();
   }
@@ -491,7 +571,8 @@
     $('adminTopbar').hidden = !isAdmin;
     $('adminStatusTabs').hidden = !isAdmin;
     $('detailAdminActions').hidden = !isAdmin;
-    $('adminBadge').textContent = adminEmail ? `管理模式 · ${adminEmail}` : '管理员模式';
+    const masked = maskEmail(adminEmail);
+    $('adminBadge').textContent = masked ? `管理模式 · ${masked}` : '管理员模式';
     $('footerAdminBtn').textContent = isAdmin ? '已登录管理端' : '管理员入口';
     $('visitorLockBtn').hidden = !unlocked || isAdmin;
 
@@ -666,6 +747,7 @@
     const item = records.find((record) => record.id === id);
     if (!item) return;
     currentDetailId = item.id;
+    detailContactRevealed = false;
     $('homeView').hidden = true;
     $('detailView').hidden = false;
 
@@ -712,10 +794,13 @@
               </div>
             </div>
             <div class="copy-field">
-              <label>联系方式</label>
+              <label>联系方式（默认脱敏防窥屏）</label>
               <div class="copy-field-row">
-                <span class="copy-field-value">${esc(item.contact)}</span>
-                <button class="copy-btn" type="button" data-copy="${esc(item.contact)}">复制</button>
+                <span class="copy-field-value" id="detailContactText">${esc(maskContact(item.contact))}</span>
+                <div class="copy-field-btns">
+                  <button class="copy-btn ghost" type="button" id="toggleContactBtn">显示</button>
+                  <button class="copy-btn" type="button" data-copy="${esc(item.contact)}">复制</button>
+                </div>
               </div>
             </div>
           </div>
@@ -726,6 +811,12 @@
         </article>
       </div>
     `;
+
+    $('toggleContactBtn').addEventListener('click', () => {
+      detailContactRevealed = !detailContactRevealed;
+      $('detailContactText').textContent = detailContactRevealed ? item.contact : maskContact(item.contact);
+      $('toggleContactBtn').textContent = detailContactRevealed ? '隐藏' : '显示';
+    });
 
     $('openPoster').addEventListener('click', () => {
       if (item.cover) {
@@ -828,10 +919,11 @@
       return;
     }
 
-    const cities = String(formData.get('cities') || '')
+    const rawCities = String(formData.get('cities') || '')
       .split(/[、,，/;\s]+/)
-      .map((v) => v.trim())
+      .map((v) => v.trim().slice(0, 24))
       .filter(Boolean);
+    const cities = [...new Set(rawCities)].slice(0, 20);
     if (!cities.length) {
       errEl.textContent = '请至少填写一个工作城市';
       errWrap.hidden = false;
@@ -1112,12 +1204,16 @@
 
       const email = String($('loginEmail').value || '').trim();
       const password = String($('loginPassword').value || '');
+      const persist = Boolean($('loginPersist').checked);
+      // 立即清空密码框 DOM 值，缩短明文密码在页面内存中的驻留窗口
+      $('loginPassword').value = '';
+
       const btn = $('loginSubmitBtn');
       btn.disabled = true;
       btn.textContent = '登录中…';
 
       try {
-        await adminSignIn(email, password);
+        await adminSignIn(email, password, persist);
         const ok = await unlockPortal('', { silent: true });
         if (!ok || !isAdmin) {
           await adminSignOut(true);
@@ -1308,6 +1404,24 @@
     $('lightbox').addEventListener('click', (event) => {
       if (event.target === $('lightbox')) closeLightbox();
     });
+
+    // 管理员 30 分钟空闲自动登出保护（防止公共电脑忘记退出）
+    const markActivity = () => {
+      if (isAdmin) lastAdminActivityAt = Date.now();
+    };
+    const checkIdleLogout = () => {
+      if (isAdmin && Date.now() - lastAdminActivityAt > IDLE_TIMEOUT_MS) {
+        adminSignOut(true).then(() => {
+          showToast('因超过 30 分钟未操作，已自动退出管理模式');
+        });
+      }
+    };
+    document.addEventListener('pointerdown', markActivity, { passive: true });
+    document.addEventListener('keydown', markActivity, { passive: true });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) checkIdleLogout();
+    });
+    setInterval(checkIdleLogout, 60 * 1000);
   }
 
   /* -------------------- Bootstrap -------------------- */
