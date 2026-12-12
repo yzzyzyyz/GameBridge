@@ -4,6 +4,8 @@
 -- 特性：幂等可重复执行；不会清空现有管理员白名单、已设群号或内推记录。
 -- ============================================================================
 
+set search_path = public, extensions;
+
 -- 1. 表结构无损升级
 -- 1.1 私有配置：新增访客签名令牌密钥与群号版本号（修改群号时轮换版本号，旧访客令牌即刻失效）
 alter table public.private_settings
@@ -40,7 +42,7 @@ create or replace function public.normalize_access_code(p_code text)
 returns text
 language plpgsql
 immutable
-set search_path = public, pg_temp
+set search_path = public, extensions, pg_temp
 as $$
 declare
   v_raw text := trim(coalesce(p_code, ''));
@@ -58,7 +60,7 @@ create or replace function public.hash_access_code(p_code text)
 returns text
 language plpgsql
 immutable
-set search_path = public, pg_temp
+set search_path = public, extensions, pg_temp
 as $$
 declare
   v_clean text := public.normalize_access_code(p_code);
@@ -83,7 +85,7 @@ create or replace function public.client_ip_hash()
 returns text
 language plpgsql
 stable
-set search_path = public, pg_temp
+set search_path = public, extensions, pg_temp
 as $$
 declare
   v_headers jsonb := '{}'::jsonb;
@@ -112,7 +114,7 @@ create or replace function public.mint_visitor_token(p_secret text, p_version te
 returns text
 language plpgsql
 immutable
-set search_path = public, pg_temp
+set search_path = public, extensions, pg_temp
 as $$
 declare
   v_expires bigint := extract(epoch from now())::bigint + greatest(60, least(coalesce(p_ttl_seconds, 43200), 604800));
@@ -131,7 +133,7 @@ returns boolean
 language sql
 stable
 security definer
-set search_path = public, pg_temp
+set search_path = public, extensions, pg_temp
 as $$
   select
     auth.role() = 'authenticated'
@@ -154,7 +156,7 @@ create or replace function public.verify_portal_access(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = public, extensions, pg_temp
 as $$
 declare
   v_is_admin boolean := public.is_admin();
@@ -383,7 +385,7 @@ create or replace function public.get_portal_data(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = public, extensions, pg_temp
 as $$
 declare
   v_auth jsonb;
@@ -432,7 +434,7 @@ create or replace function public.get_opportunity_detail(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = public, extensions, pg_temp
 as $$
 declare
   v_auth jsonb;
@@ -486,7 +488,7 @@ create or replace function public.admin_save_settings(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = public, extensions, pg_temp
 as $$
 declare
   v_clean text := public.normalize_access_code(p_new_code);
@@ -533,7 +535,7 @@ create or replace function public.admin_update_access_code(p_new_code text)
 returns jsonb
 language plpgsql
 security definer
-set search_path = public, pg_temp
+set search_path = public, extensions, pg_temp
 as $$
 declare
   v_clean text := public.normalize_access_code(p_new_code);
