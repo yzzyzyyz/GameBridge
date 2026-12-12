@@ -19,6 +19,7 @@ const mime = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon'
 };
@@ -26,6 +27,10 @@ const mime = {
 const server = http.createServer(async (req, res) => {
   try {
     const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+    if (pathname.split('/').some((seg) => seg.startsWith('.') && seg.length > 1)) {
+      res.writeHead(403).end('Forbidden');
+      return;
+    }
     let file = path.resolve(root, `.${pathname === '/' ? '/index.html' : pathname}`);
     if (file !== root && !file.startsWith(`${root}${path.sep}`)) {
       res.writeHead(403).end('Forbidden');
