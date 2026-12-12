@@ -172,6 +172,9 @@ declare
   v_settings jsonb;
   v_ip_hash text;
   v_method text := coalesce(current_setting('request.method', true), 'POST');
+  v_query text := coalesce(pg_catalog.current_query(), '');
+  v_outer text := '';
+  v_raw_headers jsonb := '{}'::jsonb;
   v_clean_code text := '';
   v_code_matched boolean := false;
   v_token_valid boolean := false;
@@ -184,12 +187,42 @@ declare
   v_limit int := case when p_scope = 'detail' then 120 else 40 end;
   v_ttl int := case when p_remember then 604800 else 43200 end;
 begin
-  -- 入口最顶部拒绝一切非 POST 请求：阻断 HEAD/GET 在 PostgREST 只读事务中跑哈希后因写入回滚而不计数的 DoS 绕过
+  -- 1) 入口最顶部拒绝一切非 POST 请求：阻断 HEAD/GET 在 PostgREST 只读事务中跑哈希后因写入回滚而不计数的 DoS 绕过
   if v_method <> 'POST' then
     return jsonb_build_object(
       'ok', false,
       'error', 'METHOD_NOT_ALLOWED',
       'message', '仅支持通过平台页面提交请求'
+    );
+  end if;
+
+  -- 2) 拒绝携带任何 PostgREST URL 外层过滤/投影/排序/分页子句（如 ?or=...like.*\ 或 ?select=...::int），
+  --    阻断利用外层 SQL 运行时异常（22025/22P02）回滚失败计数事务及构造布尔神谕
+  if strpos(lower(v_query), 'pgrst_source') > 0 then
+    v_outer := coalesce(substring(v_query from '(?is)\mpgrst_scalar"?\s*\)\s*(select\s+.*)$'), '');
+    if v_outer = ''
+       or v_outer ~* '\m(where|order|limit|offset|like|ilike|similar)\M'
+       or v_outer !~* 'from\s*\(\s*select\s+"?[^")\s]+"?\.\*\s+from\s+"?pgrst_source"?(\s+as\s+"?[^")\s]+"?)?\s*\)\s*(as\s+)?"?_postgrest_t"?\s*;?\s*$' then
+      return jsonb_build_object(
+        'ok', false,
+        'error', 'BAD_REQUEST',
+        'message', '非法请求参数'
+      );
+    end if;
+  end if;
+
+  begin
+    v_raw_headers := coalesce(nullif(current_setting('request.headers', true), ''), '{}')::jsonb;
+  exception when others then
+    v_raw_headers := '{}'::jsonb;
+  end;
+
+  if coalesce(v_raw_headers ->> 'prefer', '') ~* 'rollback'
+     or coalesce(v_raw_headers ->> 'accept', '') ~* '(text/csv|vnd\.pgrst\.(plan|object|array))' then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'BAD_REQUEST',
+      'message', '非法请求头'
     );
   end if;
 

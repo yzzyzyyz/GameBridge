@@ -174,20 +174,66 @@
 
   /* -------------------- Storage Helpers -------------------- */
 
+  function readSharedPulse() {
+    try {
+      const raw = localStorage.getItem(ADMIN_PULSE_KEY);
+      if (!raw) return null;
+      const msg = JSON.parse(raw);
+      const now = Date.now();
+      const rawAt = Number(msg?.at);
+      if (!msg || !Number.isFinite(rawAt) || rawAt <= 0 || rawAt > now + 5000) return null;
+      return {
+        type: String(msg.type || ''),
+        at: Math.min(rawAt, now),
+        sender: String(msg.sender || '')
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function touchSessionActivity(atMs) {
+    try {
+      const raw = sessionStorage.getItem(SESSION_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed?.access_token) return;
+      const now = Date.now();
+      parsed.last_active_at = Math.min(Number(atMs) || now, now);
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(parsed));
+    } catch {
+      /* ignore */
+    }
+  }
+
   function readSession() {
     try {
+      const nowMs = Date.now();
+      const pulse = readSharedPulse();
       const fromSession = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null');
       if (fromSession && fromSession.access_token && fromSession.refresh_token) {
-        return { ...fromSession, persisted: false };
+        const startedAt = Math.min(Number(fromSession.started_at) || nowMs, nowMs);
+        if (pulse?.type === 'logout' && pulse.at >= startedAt - 1000) {
+          sessionStorage.removeItem(SESSION_KEY);
+          return null;
+        }
+        const localActive = Math.min(Number(fromSession.last_active_at) || startedAt, nowMs);
+        const effectiveActive = pulse?.type === 'activity' ? Math.max(localActive, pulse.at) : localActive;
+        if (nowMs - effectiveActive > IDLE_TIMEOUT_MS) {
+          sessionStorage.removeItem(SESSION_KEY);
+          return null;
+        }
+        return { ...fromSession, started_at: startedAt, last_active_at: effectiveActive, persisted: false };
       }
       const fromLocal = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
       if (fromLocal && fromLocal.access_token && fromLocal.refresh_token) {
-        const now = Math.floor(Date.now() / 1000);
-        if (fromLocal.persisted_until && now > fromLocal.persisted_until) {
+        const nowSec = Math.floor(nowMs / 1000);
+        if (fromLocal.persisted_until && nowSec > fromLocal.persisted_until) {
           localStorage.removeItem(SESSION_KEY);
           return null;
         }
-        return { ...fromLocal, persisted: true };
+        const startedAt = Math.min(Number(fromLocal.started_at) || nowMs, nowMs);
+        return { ...fromLocal, started_at: startedAt, persisted: true };
       }
     } catch {
       /* ignore */
@@ -206,12 +252,15 @@
       const shouldPersist = typeof persistOption === 'boolean'
         ? persistOption
         : Boolean(existing?.persisted);
-      const now = Math.floor(Date.now() / 1000);
+      const nowMs = Date.now();
+      const now = Math.floor(nowMs / 1000);
       const expiresAt = session.expires_at
         || (now + Number(session.expires_in || 3600));
       const persistedUntil = shouldPersist
         ? (existing?.persisted_until || (now + MAX_PERSIST_SECONDS))
         : 0;
+      const startedAt = existing?.started_at || sessionStartedAt || nowMs;
+      const lastActiveAt = Math.min(lastAdminActivityAt || existing?.last_active_at || nowMs, nowMs);
 
       const record = JSON.stringify({
         access_token: session.access_token,
@@ -219,7 +268,9 @@
         expires_at: expiresAt,
         email: session.user?.email || session.email || existing?.email || '',
         persisted: shouldPersist,
-        persisted_until: persistedUntil
+        persisted_until: persistedUntil,
+        started_at: startedAt,
+        last_active_at: lastActiveAt
       });
 
       if (shouldPersist) {
@@ -320,12 +371,15 @@
     } catch {
       return;
     }
-    if (!msg || msg.sender === tabId) return;
-    if (msg.type === 'activity' && Number(msg.at) > lastAdminActivityAt) {
-      lastAdminActivityAt = Number(msg.at);
+    const now = Date.now();
+    const rawAt = Number(msg?.at);
+    if (!msg || msg.sender === tabId || !Number.isFinite(rawAt) || rawAt <= 0 || rawAt > now + 5000) return;
+    const at = Math.min(rawAt, now);
+    if (msg.type === 'activity' && at > lastAdminActivityAt) {
+      lastAdminActivityAt = at;
       return;
     }
-    if (msg.type === 'logout' && isAdmin && Number(msg.at) >= sessionStartedAt - 1000) {
+    if (msg.type === 'logout' && isAdmin && at >= sessionStartedAt - 1000) {
       resetAdminLocalState();
       restoreVisitorOrGate().then(() => showToast('管理员账号已在其他标签页退出'));
     }
@@ -335,15 +389,14 @@
     const now = Date.now();
     if (now - lastPulseReadAt < 2000) return;
     lastPulseReadAt = now;
-    try {
-      const raw = localStorage.getItem(ADMIN_PULSE_KEY);
-      if (!raw) return;
-      const msg = JSON.parse(raw);
-      if (msg?.type === 'activity' && Number(msg.at) > lastAdminActivityAt) {
-        lastAdminActivityAt = Number(msg.at);
-      }
-    } catch {
-      /* ignore */
+    const pulse = readSharedPulse();
+    if (!pulse) return;
+    if (pulse.type === 'logout') {
+      handleAdminPacket(pulse);
+      return;
+    }
+    if (pulse.type === 'activity' && pulse.at > lastAdminActivityAt) {
+      lastAdminActivityAt = pulse.at;
     }
   }
 
@@ -448,12 +501,20 @@
   }
 
   async function getAuthBearer(forceRefresh = false) {
+    syncSharedActivity();
     if (isAdminIdleExpired()) {
       void handleIdleLogout();
       throw new ApiError('因超过 30 分钟未操作，已自动退出管理模式', { status: 401, code: 'IDLE_TIMEOUT' });
     }
     let session = readSession();
-    if (!session) return '';
+    if (!session) {
+      if (isAdmin) {
+        resetAdminLocalState();
+        void restoreVisitorOrGate();
+        throw new ApiError('管理员会话已过期或已退出，请重新登录', { status: 401, code: 'AUTH_EXPIRED' });
+      }
+      return '';
+    }
     const now = Math.floor(Date.now() / 1000);
     if (forceRefresh || (session.expires_at && session.expires_at - now < 60)) {
       session = await refreshAdminSession(session);
@@ -549,10 +610,10 @@
       throw new ApiError(translateErrorMessage(msg), { status: res.status, code: String(data?.error || '') });
     }
     sessionEpoch += 1;
-    writeSession(data, Boolean(persist));
     lastAdminActivityAt = Date.now();
     sessionStartedAt = lastAdminActivityAt;
     broadcastAdmin({ type: 'activity', at: lastAdminActivityAt });
+    writeSession(data, Boolean(persist));
     return data;
   }
 
@@ -669,8 +730,14 @@
 
   function applyPortalPayload(data, { remember = false } = {}) {
     isAdmin = Boolean(data.is_admin);
-    if (isAdmin && !sessionStartedAt) sessionStartedAt = Date.now();
     const session = readSession();
+    if (isAdmin) {
+      sessionStartedAt = session?.started_at || sessionStartedAt || Date.now();
+      lastAdminActivityAt = session?.persisted
+        ? Date.now()
+        : (session?.last_active_at || Date.now());
+      touchSessionActivity(lastAdminActivityAt);
+    }
     adminEmail = isAdmin ? (session?.email || '') : '';
     if (!isAdmin && typeof data.visitor_token === 'string' && data.visitor_token) {
       const keepPersisted = remember || Boolean(readSavedVisitorToken()?.persisted);
@@ -686,7 +753,6 @@
       : [];
     detailCache.clear();
     unlocked = true;
-    lastAdminActivityAt = Date.now();
     syncChromeState();
     renderCommunityBox();
     render();
@@ -1918,6 +1984,7 @@
       lastAdminActivityAt = Date.now();
       if (lastAdminActivityAt - lastActivityBroadcastAt > 10000) {
         lastActivityBroadcastAt = lastAdminActivityAt;
+        touchSessionActivity(lastAdminActivityAt);
         broadcastAdmin({ type: 'activity', at: lastAdminActivityAt });
       }
     };
