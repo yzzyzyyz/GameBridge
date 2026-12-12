@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow, noarchive">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://fnfkmmwhranqvwrtdhgq.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://fnfkmmwhranqvwrtdhgq.supabase.co; object-src 'none'; frame-src 'none'; worker-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'self';">
 <meta name="theme-color" content="#f5f7f6">
 <title>GameBridge · 南哪游戏设计内推平台</title>
 <link rel="stylesheet" href="./styles.css">
@@ -52,7 +52,7 @@
           </div>
           <label class="remember-row">
             <input id="gateRemember" type="checkbox">
-            <span>在此私人设备记住验证状态（公共电脑请勿勾选）</span>
+            <span>在此私人设备记住验证状态 7 天（仅存短期签名凭证，公共电脑请勿勾选）</span>
           </label>
           <div class="alert-box error" id="gateError" hidden></div>
           <button class="btn primary full-width" type="submit" id="gateSubmitBtn">验证并进入</button>
@@ -225,6 +225,7 @@
           <div class="field">
             <label for="contact">联系方式 *</label>
             <input id="contact" name="contact" required maxlength="160" placeholder="微信、QQ 或工作邮箱">
+            <small>请确认已获内推校友授权公开，优先填写工作邮箱或内推群；仅同学点开详情时按需加载。</small>
           </div>
           <div class="field full">
             <label for="coverImage">内推封面图片（选填）</label>
@@ -309,8 +310,8 @@
           <h3 class="form-section-title">1. 访客准入验证（社团 QQ 群号）</h3>
           <div class="field">
             <label for="newAccessCode">更新准入 QQ 群号（不修改请留空）</label>
-            <input id="newAccessCode" name="newAccessCode" type="text" autocomplete="off" maxlength="32" placeholder="留空保持原群号不变；输入新群号则立即替换">
-            <small>群号在服务端仅以加盐 SHA-256 哈希保存，修改后旧群号立即失效。</small>
+            <input id="newAccessCode" name="newAccessCode" type="text" inputmode="numeric" autocomplete="off" maxlength="32" placeholder="留空保持原群号不变；输入 5～20 位数字群号则立即替换">
+            <small>群号在服务端仅以加盐哈希保存；修改后旧群号及所有设备已记住的验证状态立即失效。</small>
           </div>
 
           <h3 class="form-section-title">2. 首页社团信息栏</h3>

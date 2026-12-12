@@ -2,10 +2,38 @@
   'use strict';
 
   const SESSION_KEY = 'gamebridge.admin.session.v1';
-  const PASSCODE_LOCAL_KEY = 'gamebridge.visitor.code.v1';
-  const PASSCODE_SESSION_KEY = 'gamebridge.visitor.code.session.v1';
+  const REFRESH_LOCK_KEY = 'gamebridge.admin.refresh.lock.v1';
+  const VISITOR_TOKEN_LOCAL_KEY = 'gamebridge.visitor.token.v1';
+  const VISITOR_TOKEN_SESSION_KEY = 'gamebridge.visitor.token.session.v1';
+  const LEGACY_PASSCODE_KEYS = ['gamebridge.visitor.code.v1', 'gamebridge.visitor.code.session.v1'];
   const MAX_PERSIST_SECONDS = 7 * 24 * 3600;
   const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+  const MAX_IMAGE_PIXELS = 40 * 1000 * 1000;
+
+  class ApiError extends Error {
+    constructor(message, { status = 0, code = '', isNetwork = false } = {}) {
+      super(message);
+      this.name = 'ApiError';
+      this.status = status;
+      this.code = code;
+      this.isNetwork = isNetwork;
+    }
+  }
+
+  function isEmbeddedInFrame() {
+    try {
+      return window.top !== window.self;
+    } catch {
+      return true;
+    }
+  }
+
+  function normalizeAccessCodeInput(value) {
+    return String(value || '')
+      .trim()
+      .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+      .replace(/[\s\-－—–]+/g, '');
+  }
 
   const BASE_GROUPS = {
     companyType: { title: '公司类型', options: ['游戏研发', '游戏发行', '独立工作室', '平台与服务'] },
@@ -30,20 +58,25 @@
   let isAdmin = false;
   let adminEmail = '';
   let unlocked = false;
-  let currentAccessCode = '';
+  let currentVisitorToken = '';
+  let legacySessionCode = '';
   let currentDetailId = '';
   let adminStatusFilter = 'all';
   let query = '';
   let filters = { companyType: [], roleCategory: [], cities: [], recruitment: [] };
   let editorCoverDraft = '';
+  let editorCoverThumbDraft = '';
   let settingsQrDraft = '';
   let pendingConfirmAction = null;
   let refreshInFlight = null;
+  let idleLogoutInFlight = false;
   let lastAdminActivityAt = Date.now();
   let detailContactRevealed = false;
+  let detailLoadSeq = 0;
   let toastTimer = null;
   let searchTimer = null;
   let lastFocus = null;
+  const detailCache = new Map();
 
   const $ = (id) => document.getElementById(id);
 
@@ -192,34 +225,59 @@
     }
   }
 
-  function readSavedPasscode() {
+  function purgeLegacyPasscodes() {
     try {
-      return sessionStorage.getItem(PASSCODE_SESSION_KEY)
-        || localStorage.getItem(PASSCODE_LOCAL_KEY)
-        || '';
+      LEGACY_PASSCODE_KEYS.forEach((key) => {
+        localStorage.removeItem(key);
+        sessionStorage.removeItem(key);
+      });
     } catch {
-      return '';
+      /* ignore */
     }
   }
 
-  function savePasscode(code, remember) {
+  function isVisitorTokenFresh(token) {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 4 || parts[0] !== 'gbv1' || !/^\d{9,12}$/.test(parts[1])) return false;
+    const expires = Number(parts[1]);
+    return Number.isFinite(expires) && expires > Math.floor(Date.now() / 1000) + 15;
+  }
+
+  function readSavedVisitorToken() {
+    try {
+      const fromSession = sessionStorage.getItem(VISITOR_TOKEN_SESSION_KEY);
+      if (isVisitorTokenFresh(fromSession)) return { token: fromSession, persisted: false };
+      const fromLocal = localStorage.getItem(VISITOR_TOKEN_LOCAL_KEY);
+      if (isVisitorTokenFresh(fromLocal)) return { token: fromLocal, persisted: true };
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
+  function saveVisitorToken(token, remember) {
+    if (!isVisitorTokenFresh(token)) return;
+    currentVisitorToken = token;
+    legacySessionCode = '';
     try {
       if (remember) {
-        localStorage.setItem(PASSCODE_LOCAL_KEY, code);
-        sessionStorage.removeItem(PASSCODE_SESSION_KEY);
+        localStorage.setItem(VISITOR_TOKEN_LOCAL_KEY, token);
+        sessionStorage.removeItem(VISITOR_TOKEN_SESSION_KEY);
       } else {
-        sessionStorage.setItem(PASSCODE_SESSION_KEY, code);
-        localStorage.removeItem(PASSCODE_LOCAL_KEY);
+        sessionStorage.setItem(VISITOR_TOKEN_SESSION_KEY, token);
+        localStorage.removeItem(VISITOR_TOKEN_LOCAL_KEY);
       }
     } catch {
       /* ignore */
     }
   }
 
-  function clearSavedPasscode() {
+  function clearSavedVisitorToken() {
+    currentVisitorToken = '';
+    legacySessionCode = '';
     try {
-      localStorage.removeItem(PASSCODE_LOCAL_KEY);
-      sessionStorage.removeItem(PASSCODE_SESSION_KEY);
+      localStorage.removeItem(VISITOR_TOKEN_LOCAL_KEY);
+      sessionStorage.removeItem(VISITOR_TOKEN_SESSION_KEY);
     } catch {
       /* ignore */
     }
@@ -227,38 +285,90 @@
 
   /* -------------------- Supabase HTTP Client -------------------- */
 
+  function isAdminIdleExpired() {
+    return isAdmin && Date.now() - lastAdminActivityAt > IDLE_TIMEOUT_MS;
+  }
+
+  async function withCrossTabRefreshLock(task) {
+    if (navigator.locks?.request) {
+      return navigator.locks.request(REFRESH_LOCK_KEY, { mode: 'exclusive' }, task);
+    }
+    const owner = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      try {
+        const raw = JSON.parse(localStorage.getItem(REFRESH_LOCK_KEY) || 'null');
+        if (!raw || raw.until < Date.now()) {
+          localStorage.setItem(REFRESH_LOCK_KEY, JSON.stringify({ owner, until: Date.now() + 8000 }));
+          const confirmed = JSON.parse(localStorage.getItem(REFRESH_LOCK_KEY) || 'null');
+          if (confirmed?.owner === owner) {
+            try {
+              return await task();
+            } finally {
+              const current = JSON.parse(localStorage.getItem(REFRESH_LOCK_KEY) || 'null');
+              if (current?.owner === owner) localStorage.removeItem(REFRESH_LOCK_KEY);
+            }
+          }
+        }
+      } catch {
+        return task();
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60 + Math.random() * 80));
+    }
+    return task();
+  }
+
   async function refreshAdminSession(session) {
     if (!session?.refresh_token) return null;
     if (refreshInFlight) return refreshInFlight;
 
-    refreshInFlight = (async () => {
+    refreshInFlight = withCrossTabRefreshLock(async () => {
+      const latest = readSession();
+      const now = Math.floor(Date.now() / 1000);
+      if (latest && latest.refresh_token !== session.refresh_token && latest.expires_at - now > 60) {
+        return latest;
+      }
+      const target = latest || session;
+      let res;
       try {
-        const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+        res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
           method: 'POST',
           headers: {
             apikey: SUPABASE_ANON_KEY,
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify({ refresh_token: session.refresh_token })
+          body: JSON.stringify({ refresh_token: target.refresh_token })
         });
-        if (!res.ok) {
-          writeSession(null);
-          return null;
-        }
-        const next = await res.json();
-        writeSession(next);
-        return readSession();
       } catch {
-        return null;
-      } finally {
-        refreshInFlight = null;
+        throw new ApiError('网络连接失败，无法刷新登录状态，请检查网络后重试', { isNetwork: true });
       }
-    })();
+
+      if (res.status === 400 || res.status === 401 || res.status === 403) {
+        writeSession(null);
+        throw new ApiError('管理员登录已过期，请重新登录', { status: res.status, code: 'AUTH_EXPIRED' });
+      }
+      if (!res.ok) {
+        throw new ApiError(`认证服务暂时不可用 (${res.status})，请稍后重试`, { status: res.status });
+      }
+
+      const next = await res.json().catch(() => null);
+      if (!next?.access_token || !next?.refresh_token) {
+        throw new ApiError('认证服务返回异常，请稍后重试', { status: res.status });
+      }
+      writeSession(next, Boolean(target.persisted));
+      return readSession();
+    }).finally(() => {
+      refreshInFlight = null;
+    });
 
     return refreshInFlight;
   }
 
   async function getAuthBearer(forceRefresh = false) {
+    if (isAdminIdleExpired()) {
+      void handleIdleLogout();
+      throw new ApiError('因超过 30 分钟未操作，已自动退出管理模式', { status: 401, code: 'IDLE_TIMEOUT' });
+    }
     let session = readSession();
     if (!session) return '';
     const now = Math.floor(Date.now() / 1000);
@@ -270,7 +380,7 @@
 
   async function supabaseRequest(path, { method = 'GET', body, prefer, useAdminAuth = true } = {}) {
     if (!isConfigured()) {
-      throw new Error('尚未配置 SUPABASE_URL 与 SUPABASE_ANON_KEY，请先编辑 config.js');
+      throw new ApiError('尚未配置 SUPABASE_URL 与 SUPABASE_ANON_KEY，请先编辑 config.js');
     }
 
     const doFetch = async (bearer) => {
@@ -285,17 +395,21 @@
       if (body !== undefined) headers['Content-Type'] = 'application/json';
       if (prefer) headers.Prefer = prefer;
 
-      return fetch(`${SUPABASE_URL}${path}`, {
-        method,
-        headers,
-        body: body !== undefined ? JSON.stringify(body) : undefined
-      });
+      try {
+        return await fetch(`${SUPABASE_URL}${path}`, {
+          method,
+          headers,
+          body: body !== undefined ? JSON.stringify(body) : undefined
+        });
+      } catch {
+        throw new ApiError('网络连接失败，请检查网络后重试', { isNetwork: true });
+      }
     };
 
     let bearer = useAdminAuth ? await getAuthBearer(false) : '';
     let res = await doFetch(bearer);
 
-    if (res.status === 401 && useAdminAuth && readSession()) {
+    if (res.status === 401 && useAdminAuth && bearer && readSession()) {
       bearer = await getAuthBearer(true);
       res = await doFetch(bearer);
     }
@@ -312,7 +426,13 @@
 
     if (!res.ok) {
       const msg = payload?.message || payload?.msg || payload?.error_description || payload?.error || `请求失败 (${res.status})`;
-      throw new Error(translateErrorMessage(msg));
+      if ((res.status === 401 || res.status === 403) && useAdminAuth && bearer) {
+        writeSession(null);
+      }
+      throw new ApiError(translateErrorMessage(msg), {
+        status: res.status,
+        code: String(payload?.code || '')
+      });
     }
 
     return payload;
@@ -322,36 +442,89 @@
     const text = String(raw || '');
     if (/Invalid login credentials/i.test(text)) return '邮箱或密码错误，请检查后重试';
     if (/Email not confirmed/i.test(text)) return '该管理员邮箱尚未确认，请在 Supabase 后台勾选 Auto Confirm User';
-    if (/FORBIDDEN|row-level security/i.test(text)) return '当前账号不在管理员白名单中或登录已过期';
-    if (/rate limit|too many requests/i.test(text)) return '请求过于频繁，请稍后再试';
+    if (/FORBIDDEN|row-level security|permission denied/i.test(text)) return '当前账号不在管理员白名单中或登录已过期';
+    if (/5 到 20 位数字/.test(text)) return '准入 QQ 群号需为 5～20 位数字';
+    if (/rate limit|too many requests|TOO_MANY/i.test(text)) return '请求过于频繁，请稍后再试';
+    if (/violates check constraint/i.test(text)) return '填写内容未通过长度或格式校验，请检查必填项与图片大小';
+    if (/Could not find the function/i.test(text)) return '云端数据库尚未执行最新安全补丁，请先在 Supabase SQL Editor 运行 security-patch-2.sql';
     if (/Failed to fetch|NetworkError/i.test(text)) return '网络连接失败，请检查网络或 config.js 中的 SUPABASE_URL';
     return text;
   }
 
   async function adminSignIn(email, password, persist = false) {
+    if (isEmbeddedInFrame()) throw new ApiError('禁止在嵌入式框架中登录');
     if (!isConfigured()) {
-      throw new Error('尚未配置 SUPABASE_URL 与 SUPABASE_ANON_KEY，请先完成 config.js 配置');
+      throw new ApiError('尚未配置 SUPABASE_URL 与 SUPABASE_ANON_KEY，请先完成 config.js 配置');
     }
-    const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
-      method: 'POST',
-      headers: {
-        apikey: SUPABASE_ANON_KEY,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ email, password })
-    });
+    let res;
+    try {
+      res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ email, password })
+      });
+    } catch {
+      throw new ApiError('网络连接失败，请检查网络后重试', { isNetwork: true });
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const msg = data?.msg || data?.error_description || data?.message || '登录失败';
-      throw new Error(translateErrorMessage(msg));
+      throw new ApiError(translateErrorMessage(msg), { status: res.status, code: String(data?.error || '') });
     }
     writeSession(data, Boolean(persist));
     lastAdminActivityAt = Date.now();
     return data;
   }
 
+  function resetAdminLocalState() {
+    writeSession(null);
+    isAdmin = false;
+    adminEmail = '';
+    adminStatusFilter = 'all';
+    editorCoverDraft = '';
+    editorCoverThumbDraft = '';
+    detailCache.clear();
+    ['editorOverlay', 'settingsOverlay', 'confirmOverlay', 'loginOverlay'].forEach((id) => {
+      if (!$(id).hidden) closeOverlay(id);
+    });
+  }
+
+  async function restoreVisitorOrGate() {
+    records = [];
+    unlocked = false;
+    const saved = readSavedVisitorToken();
+    if (saved) {
+      try {
+        const ok = await unlockPortal({ visitorToken: saved.token, remember: saved.persisted, silent: true });
+        if (ok) {
+          syncChromeState();
+          return;
+        }
+      } catch {
+        /* fall through to gate */
+      }
+    } else if (legacySessionCode) {
+      try {
+        const ok = await unlockPortal({ accessCode: legacySessionCode, silent: true });
+        if (ok) {
+          syncChromeState();
+          return;
+        }
+      } catch {
+        /* fall through to gate */
+      }
+    }
+    syncChromeState();
+    showGateView();
+  }
+
   async function adminSignOut(silent = false) {
-    const bearer = await getAuthBearer(false);
+    const session = readSession();
+    const bearer = session?.access_token || '';
+    resetAdminLocalState();
     if (bearer && isConfigured()) {
       fetch(`${SUPABASE_URL}/auth/v1/logout`, {
         method: 'POST',
@@ -361,22 +534,19 @@
         }
       }).catch(() => {});
     }
-    writeSession(null);
-    isAdmin = false;
-    adminEmail = '';
-    adminStatusFilter = 'all';
-
-    const savedCode = currentAccessCode || readSavedPasscode();
-    if (savedCode) {
-      const ok = await unlockPortal(savedCode, { silent: true });
-      if (!ok) showGateView();
-    } else {
-      records = [];
-      unlocked = false;
-      showGateView();
-    }
-    syncChromeState();
+    await restoreVisitorOrGate();
     if (!silent) showToast('已退出管理员模式');
+  }
+
+  async function handleIdleLogout() {
+    if (!isAdmin || idleLogoutInFlight) return;
+    idleLogoutInFlight = true;
+    try {
+      await adminSignOut(true);
+      showToast('因超过 30 分钟未操作，已自动退出管理模式');
+    } finally {
+      idleLogoutInFlight = false;
+    }
   }
 
   /* -------------------- Data Normalization & Loading -------------------- */
@@ -391,18 +561,25 @@
       recruitment: Array.isArray(row.recruitment) ? row.recruitment.map((v) => String(v).trim()).filter(Boolean) : [],
       cities: Array.isArray(row.cities) ? row.cities.map((v) => String(v).trim()).filter(Boolean) : [],
       code: String(row.code || '').trim(),
-      contact: String(row.contact || '').trim(),
+      contact: row.contact === undefined || row.contact === null ? null : String(row.contact || '').trim(),
       description: String(row.description || '').trim(),
       cover: safeImageSrc(row.cover || ''),
+      coverThumb: safeImageSrc(row.cover_thumb || ''),
+      hasCover: Boolean(row.has_cover ?? Boolean(row.cover)),
       status: row.status === 'archived' ? 'archived' : 'active',
-      createdAt: String(row.created_at || '')
+      createdAt: String(row.created_at || ''),
+      updatedAt: String(row.updated_at || '')
     };
   }
 
-  function applyPortalPayload(data) {
+  function applyPortalPayload(data, { remember = false } = {}) {
     isAdmin = Boolean(data.is_admin);
     const session = readSession();
     adminEmail = isAdmin ? (session?.email || '') : '';
+    if (!isAdmin && typeof data.visitor_token === 'string' && data.visitor_token) {
+      const keepPersisted = remember || Boolean(readSavedVisitorToken()?.persisted);
+      saveVisitorToken(data.visitor_token, keepPersisted);
+    }
     siteSettings = {
       ...DEFAULT_SETTINGS,
       ...(data.settings || {}),
@@ -411,7 +588,9 @@
     records = Array.isArray(data.opportunities)
       ? data.opportunities.map(normalizeRecord)
       : [];
+    detailCache.clear();
     unlocked = true;
+    lastAdminActivityAt = Date.now();
     syncChromeState();
     renderCommunityBox();
     render();
@@ -425,27 +604,102 @@
     }
   }
 
-  async function unlockPortal(accessCode, { silent = false } = {}) {
-    const result = await supabaseRequest('/rest/v1/rpc/get_portal_data', {
-      method: 'POST',
-      body: { p_access_code: String(accessCode || '').trim() },
-      useAdminAuth: true
-    });
+  function formatPortalError(result) {
+    const base = result?.message || '社团 QQ 群号不正确，请确认后重试';
+    const wait = Number(result?.retry_after || 0);
+    if (wait > 0) {
+      const mins = Math.ceil(wait / 60);
+      return `${base}（约 ${mins} 分钟后可重试）`;
+    }
+    return base;
+  }
+
+  async function unlockPortal({ accessCode = '', visitorToken = '', remember = false, silent = false, useAdminAuth = false } = {}) {
+    const cleanCode = normalizeAccessCodeInput(accessCode);
+    const cleanToken = String(visitorToken || '').trim();
+    let result;
+    try {
+      result = await supabaseRequest('/rest/v1/rpc/get_portal_data', {
+        method: 'POST',
+        body: { p_access_code: cleanCode, p_visitor_token: cleanToken, p_remember: Boolean(remember) },
+        useAdminAuth
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'PGRST202') {
+        result = await supabaseRequest('/rest/v1/rpc/get_portal_data', {
+          method: 'POST',
+          body: { p_access_code: cleanCode },
+          useAdminAuth
+        });
+      } else {
+        throw err;
+      }
+    }
 
     if (!result || !result.ok) {
+      if (cleanToken && result?.error === 'INVALID_CODE') {
+        clearSavedVisitorToken();
+      }
       if (!silent) {
         const errEl = $('gateError');
-        errEl.textContent = result?.message || '社团 QQ 群号不正确，请确认后重试';
+        errEl.textContent = formatPortalError(result);
         errEl.hidden = false;
       }
       return false;
     }
 
-    currentAccessCode = String(accessCode || '').trim();
+    if (!result.is_admin && !result.visitor_token && cleanCode) {
+      legacySessionCode = cleanCode;
+    }
     $('gateError').hidden = true;
-    applyPortalPayload(result);
+    applyPortalPayload(result, { remember });
     showHomeView();
     return true;
+  }
+
+  async function loadFullOpportunity(id, { force = false } = {}) {
+    if (!force && detailCache.has(id)) return detailCache.get(id);
+
+    let full = null;
+    if (isAdmin) {
+      const rows = await supabaseRequest(`/rest/v1/opportunities?id=eq.${encodeURIComponent(id)}&select=*`);
+      if (!Array.isArray(rows) || !rows[0]) {
+        throw new ApiError('记录不存在或当前账号已无管理员权限，请重新登录', { status: 403, code: 'RLS_BLOCKED' });
+      }
+      full = normalizeRecord(rows[0]);
+    } else {
+      let result;
+      try {
+        result = await supabaseRequest('/rest/v1/rpc/get_opportunity_detail', {
+          method: 'POST',
+          body: { p_id: id, p_access_code: legacySessionCode, p_visitor_token: currentVisitorToken },
+          useAdminAuth: false
+        });
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'PGRST202') return null;
+        throw err;
+      }
+      if (!result?.ok || !result.opportunity) {
+        if (result?.error === 'INVALID_CODE') {
+          clearSavedVisitorToken();
+          unlocked = false;
+          records = [];
+          syncChromeState();
+          showGateView();
+          $('gateError').textContent = '验证状态已过期或群号已更新，请重新输入社团 QQ 群号';
+          $('gateError').hidden = false;
+        }
+        throw new ApiError(formatPortalError(result), { code: String(result?.error || '') });
+      }
+      if (result.visitor_token) {
+        saveVisitorToken(result.visitor_token, Boolean(readSavedVisitorToken()?.persisted));
+      }
+      full = normalizeRecord(result.opportunity);
+    }
+
+    detailCache.set(id, full);
+    records = records.map((r) => (r.id === id ? { ...r, ...full } : r));
+    return full;
   }
 
   /* -------------------- Image Compression (Client-Side WebP) -------------------- */
@@ -468,19 +722,26 @@
     });
   }
 
-  async function compressImageFile(file, { maxSide = 960, quality = 0.82, maxChars = 220000 } = {}) {
-    if (!file) return '';
+  async function decodeSafeImageFile(file) {
+    if (!file) return null;
     if (file.size > 10 * 1024 * 1024) {
       throw new Error('原始图片不能超过 10 MB');
     }
     const rawDataUrl = await readFileAsDataUrl(file);
     const img = await loadImageElement(rawDataUrl);
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    if (!width || !height) throw new Error('无法识别图片尺寸');
+    if (width * height > MAX_IMAGE_PIXELS) {
+      throw new Error('图片分辨率过大（超过 4000 万像素），请缩小后再上传');
+    }
+    return img;
+  }
 
-    const encodeAt = (limitSide, q) => {
+  function encodeImageVariant(img, { maxSide, quality, maxChars, crisp = false }) {
+    const encodeAt = (limitSide, q, preferLossless = false) => {
       let width = img.naturalWidth || img.width;
       let height = img.naturalHeight || img.height;
-      if (!width || !height) throw new Error('无法识别图片尺寸');
-
       if (Math.max(width, height) > limitSide) {
         const ratio = limitSide / Math.max(width, height);
         width = Math.max(1, Math.round(width * ratio));
@@ -491,20 +752,31 @@
       canvas.width = width;
       canvas.height = height;
       const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = !crisp;
+      ctx.imageSmoothingQuality = 'high';
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, width, height);
       ctx.drawImage(img, 0, 0, width, height);
 
+      if (preferLossless) {
+        const losslessWebp = canvas.toDataURL('image/webp', 1);
+        const png = canvas.toDataURL('image/png');
+        const bestLossless = losslessWebp.startsWith('data:image/webp') && losslessWebp.length <= png.length
+          ? losslessWebp
+          : png;
+        if (bestLossless.length <= maxChars) return bestLossless;
+      }
+
       let out = canvas.toDataURL('image/webp', q);
       if (!out.startsWith('data:image/webp')) {
-        out = canvas.toDataURL('image/jpeg', q);
+        out = canvas.toDataURL(preferLossless ? 'image/png' : 'image/jpeg', q);
       }
       return out;
     };
 
-    let compressed = encodeAt(maxSide, quality);
+    let compressed = encodeAt(maxSide, quality, crisp);
     if (compressed.length > maxChars) {
-      compressed = encodeAt(Math.round(maxSide * 0.72), 0.68);
+      compressed = encodeAt(Math.round(maxSide * 0.72), Math.min(quality, 0.68), false);
     }
     if (compressed.length > maxChars) {
       throw new Error('图片内容过于复杂，压缩后仍超出大小限制，请裁剪后重试');
@@ -512,6 +784,21 @@
     const clean = safeImageSrc(compressed);
     if (!clean) throw new Error('图片编码格式异常');
     return clean;
+  }
+
+  async function compressImageFile(file, { maxSide = 960, quality = 0.82, maxChars = 220000, crisp = false } = {}) {
+    const img = await decodeSafeImageFile(file);
+    if (!img) return '';
+    return encodeImageVariant(img, { maxSide, quality, maxChars, crisp });
+  }
+
+  async function prepareCoverImages(file) {
+    const img = await decodeSafeImageFile(file);
+    if (!img) return { cover: '', coverThumb: '' };
+    return {
+      cover: encodeImageVariant(img, { maxSide: 960, quality: 0.82, maxChars: 240000 }),
+      coverThumb: encodeImageVariant(img, { maxSide: 360, quality: 0.72, maxChars: 50000 })
+    };
   }
 
   /* -------------------- View & Rendering -------------------- */
@@ -554,6 +841,8 @@
   }
 
   function showGateView() {
+    detailLoadSeq += 1;
+    $('gateCodeInput').value = '';
     $('gateView').hidden = false;
     $('homeView').hidden = true;
     $('detailView').hidden = true;
@@ -641,11 +930,11 @@
     return Object.values(filters).reduce((sum, list) => sum + list.length, 0);
   }
 
-  function coverMarkup(item) {
+  function coverMarkup(item, { list = false } = {}) {
     const themeClass = coverThemeClass(item.company);
-    const safeCover = safeImageSrc(item.cover);
+    const safeCover = safeImageSrc(list ? (item.coverThumb || item.cover) : (item.cover || item.coverThumb));
     const visual = safeCover
-      ? `<img src="${esc(safeCover)}" alt="${esc(item.company)}内推封面">`
+      ? `<img src="${esc(safeCover)}" alt="${esc(item.company)}内推封面"${list ? ' loading="lazy"' : ''}>`
       : `<span class="cover-initial">${esc(item.company.slice(0, 1) || 'G')}</span><span class="cover-word">GAMEBRIDGE · 内推机会</span>`;
 
     const leftTag = item.status === 'archived'
@@ -702,7 +991,7 @@
         : '';
 
       return `<article class="opportunity${archivedClass}">
-        <button class="cover-button" type="button" data-detail="${esc(item.id)}" aria-label="查看${esc(item.company)}${esc(item.role)}详情">${coverMarkup(item)}</button>
+        <button class="cover-button" type="button" data-detail="${esc(item.id)}" aria-label="查看${esc(item.company)}${esc(item.role)}详情">${coverMarkup(item, { list: true })}</button>
         <div class="card-body">
           <div class="company-line"><span>${esc(item.company)}</span><span>${esc(item.companyType)}</span></div>
           <button class="card-title" type="button" data-detail="${esc(item.id)}">${esc(item.role)}</button>
@@ -743,14 +1032,7 @@
     $('applyFilters').textContent = `查看 ${visibleRecords().length} 条结果`;
   }
 
-  function openDetail(id) {
-    const item = records.find((record) => record.id === id);
-    if (!item) return;
-    currentDetailId = item.id;
-    detailContactRevealed = false;
-    $('homeView').hidden = true;
-    $('detailView').hidden = false;
-
+  function renderDetailContent(item, { loading = false } = {}) {
     const detailAdmin = $('detailAdminActions');
     if (isAdmin) {
       const toggleLabel = item.status === 'archived' ? '重新上架' : '下架';
@@ -766,6 +1048,10 @@
     }
 
     const statusText = item.status === 'archived' ? '已下架（仅管理员可见）' : '社团管理团队维护';
+    const contactReady = typeof item.contact === 'string';
+    const contactText = contactReady
+      ? (detailContactRevealed ? item.contact : maskContact(item.contact))
+      : (loading ? '正在安全加载联系方式…' : '联系方式暂不可用');
 
     $('detailContent').innerHTML = `
       <div class="detail-layout">
@@ -796,10 +1082,10 @@
             <div class="copy-field">
               <label>联系方式（默认脱敏防窥屏）</label>
               <div class="copy-field-row">
-                <span class="copy-field-value" id="detailContactText">${esc(maskContact(item.contact))}</span>
+                <span class="copy-field-value" id="detailContactText">${esc(contactText)}</span>
                 <div class="copy-field-btns">
-                  <button class="copy-btn ghost" type="button" id="toggleContactBtn">显示</button>
-                  <button class="copy-btn" type="button" data-copy="${esc(item.contact)}">复制</button>
+                  <button class="copy-btn ghost" type="button" id="toggleContactBtn"${contactReady ? '' : ' disabled'}>${detailContactRevealed ? '隐藏' : '显示'}</button>
+                  <button class="copy-btn" type="button" data-copy="${esc(item.contact || '')}"${contactReady ? '' : ' disabled'}>复制</button>
                 </div>
               </div>
             </div>
@@ -812,24 +1098,54 @@
       </div>
     `;
 
-    $('toggleContactBtn').addEventListener('click', () => {
-      detailContactRevealed = !detailContactRevealed;
-      $('detailContactText').textContent = detailContactRevealed ? item.contact : maskContact(item.contact);
-      $('toggleContactBtn').textContent = detailContactRevealed ? '隐藏' : '显示';
-    });
+    if (contactReady) {
+      $('toggleContactBtn').addEventListener('click', () => {
+        detailContactRevealed = !detailContactRevealed;
+        $('detailContactText').textContent = detailContactRevealed ? item.contact : maskContact(item.contact);
+        $('toggleContactBtn').textContent = detailContactRevealed ? '隐藏' : '显示';
+      });
+    }
 
     $('openPoster').addEventListener('click', () => {
       if (item.cover) {
         openLightbox(item.cover, `${item.company}内推封面`);
+      } else if (loading && item.hasCover) {
+        showToast('高清封面加载中，请稍候');
       } else {
         showToast('当前为默认渐变封面，暂无大图');
       }
     });
+  }
 
+  function openDetail(id) {
+    const item = records.find((record) => record.id === id);
+    if (!item) return;
+    const seq = ++detailLoadSeq;
+    currentDetailId = item.id;
+    detailContactRevealed = false;
+    $('homeView').hidden = true;
+    $('detailView').hidden = false;
+
+    const needsLoad = item.contact === null || (item.hasCover && !item.cover);
+    renderDetailContent(item, { loading: needsLoad });
     window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    if (needsLoad) {
+      loadFullOpportunity(id).then((full) => {
+        if (seq !== detailLoadSeq || currentDetailId !== id || !full) return;
+        renderDetailContent(records.find((r) => r.id === id) || full);
+      }).catch((err) => {
+        if (seq !== detailLoadSeq) return;
+        showToast(err.message || '详情加载失败');
+        const latest = records.find((r) => r.id === id);
+        if (latest && currentDetailId === id) renderDetailContent(latest, { loading: false });
+      });
+    }
   }
 
   function goHome() {
+    detailLoadSeq += 1;
+    currentDetailId = '';
     if (!unlocked) {
       showGateView();
       return;
@@ -862,7 +1178,7 @@
   }
 
   function openCreateModal() {
-    if (!isAdmin) return;
+    if (!isAdmin || isEmbeddedInFrame()) return;
     $('editorForm').reset();
     $('editorId').value = '';
     $('editorTitle').textContent = '发布内推';
@@ -870,14 +1186,27 @@
     $('statusSelect').value = 'active';
     $('editorErrorWrap').hidden = true;
     editorCoverDraft = '';
+    editorCoverThumbDraft = '';
     syncCoverPreviewUI();
     openOverlay('editorOverlay');
   }
 
-  function openEditModal(id) {
-    if (!isAdmin) return;
-    const item = records.find((r) => r.id === id);
-    if (!item) return;
+  async function openEditModal(id) {
+    if (!isAdmin || isEmbeddedInFrame()) return;
+    const base = records.find((r) => r.id === id);
+    if (!base) return;
+
+    let item = base;
+    try {
+      const full = await loadFullOpportunity(id, { force: true });
+      if (full) item = full;
+    } catch (err) {
+      showToast(err.message || '加载最新内推数据失败');
+      if (err instanceof ApiError && (err.status === 403 || err.code === 'RLS_BLOCKED')) {
+        await adminSignOut(true);
+      }
+      return;
+    }
 
     $('editorForm').reset();
     $('editorId').value = item.id;
@@ -890,7 +1219,7 @@
     $('cities').value = item.cities.join('、');
     $('statusSelect').value = item.status;
     $('code').value = item.code;
-    $('contact').value = item.contact;
+    $('contact').value = item.contact || '';
     $('description').value = item.description;
 
     document.querySelectorAll('#editorForm input[name="recruitment"]').forEach((box) => {
@@ -899,13 +1228,30 @@
 
     $('editorErrorWrap').hidden = true;
     editorCoverDraft = item.cover || '';
+    editorCoverThumbDraft = item.coverThumb || '';
     syncCoverPreviewUI();
     openOverlay('editorOverlay');
   }
 
+  async function saveOpportunityRow(editingId, payload) {
+    const path = editingId
+      ? `/rest/v1/opportunities?id=eq.${encodeURIComponent(editingId)}`
+      : '/rest/v1/opportunities';
+    const method = editingId ? 'PATCH' : 'POST';
+    try {
+      return await supabaseRequest(path, { method, body: payload, prefer: 'return=representation' });
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'PGRST204' && 'cover_thumb' in payload) {
+        const { cover_thumb: _omit, ...legacyPayload } = payload;
+        return supabaseRequest(path, { method, body: legacyPayload, prefer: 'return=representation' });
+      }
+      throw err;
+    }
+  }
+
   async function handleEditorSubmit(event) {
     event.preventDefault();
-    if (!isAdmin) return;
+    if (!isAdmin || isEmbeddedInFrame()) return;
 
     const errWrap = $('editorErrorWrap');
     const errEl = $('editorError');
@@ -937,9 +1283,12 @@
 
     try {
       let cover = editorCoverDraft;
+      let coverThumb = editorCoverThumbDraft;
       const newFile = $('coverImage').files[0];
       if (newFile) {
-        cover = await compressImageFile(newFile, { maxSide: 960, quality: 0.82, maxChars: 240000 });
+        const prepared = await prepareCoverImages(newFile);
+        cover = prepared.cover;
+        coverThumb = prepared.coverThumb;
       }
 
       const payload = {
@@ -953,42 +1302,37 @@
         contact: String(formData.get('contact') || '').trim(),
         description: String(formData.get('description') || '').trim(),
         cover: cover || '',
+        cover_thumb: cover ? (coverThumb || cover) : '',
         status: formData.get('status') === 'archived' ? 'archived' : 'active'
       };
 
       const editingId = String($('editorId').value || '').trim();
-      if (editingId) {
-        const rows = await supabaseRequest(`/rest/v1/opportunities?id=eq.${encodeURIComponent(editingId)}`, {
-          method: 'PATCH',
-          body: payload,
-          prefer: 'return=representation'
-        });
-        const updated = Array.isArray(rows) && rows[0] ? normalizeRecord(rows[0]) : normalizeRecord({ ...payload, id: editingId });
-        records = records.map((r) => (r.id === editingId ? updated : r));
-        closeOverlay('editorOverlay');
-        render();
-        renderFilters();
-        if (currentDetailId === editingId) openDetail(editingId);
-        showToast('内推信息已更新');
-      } else {
-        const rows = await supabaseRequest('/rest/v1/opportunities', {
-          method: 'POST',
-          body: payload,
-          prefer: 'return=representation'
-        });
-        if (Array.isArray(rows) && rows[0]) {
-          records.unshift(normalizeRecord(rows[0]));
-        } else {
-          await unlockPortal(currentAccessCode, { silent: true });
-        }
-        closeOverlay('editorOverlay');
-        render();
-        renderFilters();
-        showToast('新内推已发布');
+      const rows = await saveOpportunityRow(editingId, payload);
+      if (!Array.isArray(rows) || !rows[0]) {
+        throw new ApiError('保存未生效：记录不存在或管理员权限已失效，请重新登录后再试', { status: 403, code: 'RLS_BLOCKED' });
       }
+      const savedRecord = normalizeRecord(rows[0]);
+      detailCache.set(savedRecord.id, savedRecord);
+      if (editingId) {
+        records = records.map((r) => (r.id === editingId ? savedRecord : r));
+      } else {
+        records.unshift(savedRecord);
+      }
+      closeOverlay('editorOverlay');
+      render();
+      renderFilters();
+      if (editingId && currentDetailId === editingId) {
+        openDetail(editingId);
+      } else if (!editingId && currentDetailId) {
+        goHome();
+      }
+      showToast(editingId ? '内推信息已更新' : '新内推已发布');
     } catch (err) {
       errEl.textContent = err.message || '保存失败，请重试';
       errWrap.hidden = false;
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.code === 'RLS_BLOCKED')) {
+        await adminSignOut(true);
+      }
     } finally {
       submitBtn.disabled = false;
       submitBtn.textContent = originalText;
@@ -996,7 +1340,7 @@
   }
 
   async function toggleOpportunityStatus(id) {
-    if (!isAdmin) return;
+    if (!isAdmin || isEmbeddedInFrame()) return;
     const item = records.find((r) => r.id === id);
     if (!item) return;
 
@@ -1007,18 +1351,25 @@
         body: { status: nextStatus },
         prefer: 'return=representation'
       });
-      const updated = Array.isArray(rows) && rows[0] ? normalizeRecord(rows[0]) : { ...item, status: nextStatus };
+      if (!Array.isArray(rows) || !rows[0]) {
+        throw new ApiError('操作未生效：记录不存在或管理员权限已失效，请重新登录', { status: 403, code: 'RLS_BLOCKED' });
+      }
+      const updated = normalizeRecord(rows[0]);
+      detailCache.set(id, updated);
       records = records.map((r) => (r.id === id ? updated : r));
       render();
       if (currentDetailId === id) openDetail(id);
       showToast(nextStatus === 'active' ? '已重新上架' : '已下架隐藏');
     } catch (err) {
       showToast(err.message || '状态更新失败');
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.code === 'RLS_BLOCKED')) {
+        await adminSignOut(true);
+      }
     }
   }
 
   function confirmDeleteOpportunity(id) {
-    if (!isAdmin) return;
+    if (!isAdmin || isEmbeddedInFrame()) return;
     const item = records.find((r) => r.id === id);
     if (!item) return;
 
@@ -1028,9 +1379,14 @@
       btn.disabled = true;
       btn.textContent = '删除中…';
       try {
-        await supabaseRequest(`/rest/v1/opportunities?id=eq.${encodeURIComponent(id)}`, {
-          method: 'DELETE'
+        const rows = await supabaseRequest(`/rest/v1/opportunities?id=eq.${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          prefer: 'return=representation'
         });
+        if (!Array.isArray(rows) || !rows[0]) {
+          throw new ApiError('删除未生效：记录不存在或管理员权限已失效，请重新登录', { status: 403, code: 'RLS_BLOCKED' });
+        }
+        detailCache.delete(id);
         records = records.filter((r) => r.id !== id);
         closeOverlay('confirmOverlay');
         if (currentDetailId === id) showHomeView();
@@ -1039,6 +1395,10 @@
         showToast('已删除该条内推');
       } catch (err) {
         showToast(err.message || '删除失败');
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.code === 'RLS_BLOCKED')) {
+          closeOverlay('confirmOverlay');
+          await adminSignOut(true);
+        }
       } finally {
         btn.disabled = false;
         btn.textContent = '确认删除';
@@ -1061,7 +1421,7 @@
   }
 
   function openSettingsModal() {
-    if (!isAdmin) return;
+    if (!isAdmin || isEmbeddedInFrame()) return;
     $('settingsForm').reset();
     $('newAccessCode').value = '';
     $('noticeTitleInput').value = siteSettings.notice_title || DEFAULT_SETTINGS.notice_title;
@@ -1075,14 +1435,23 @@
 
   async function handleSettingsSubmit(event) {
     event.preventDefault();
-    if (!isAdmin) return;
+    if (!isAdmin || isEmbeddedInFrame()) return;
 
     const errEl = $('settingsError');
     errEl.hidden = true;
 
-    const newCode = String($('newAccessCode').value || '').trim();
-    if (newCode && (newCode.length < 4 || newCode.length > 32)) {
-      errEl.textContent = '准入 QQ 群号长度需在 4 到 32 个字符之间';
+    const newCode = normalizeAccessCodeInput($('newAccessCode').value);
+    if (newCode && !/^\d{5,20}$/.test(newCode)) {
+      errEl.textContent = '准入 QQ 群号需为 5～20 位数字';
+      errEl.hidden = false;
+      return;
+    }
+
+    const noticeTitle = String($('noticeTitleInput').value || '').trim();
+    const noticeBody = String($('noticeBodyInput').value || '').trim();
+    const qrCaption = String($('qrCaptionInput').value || '').trim();
+    if (!noticeTitle || !noticeBody || !qrCaption) {
+      errEl.textContent = '信息栏标题、说明与占位文字均不能为空';
       errEl.hidden = false;
       return;
     }
@@ -1095,36 +1464,49 @@
       let qrImage = settingsQrDraft;
       const qrFile = $('qrImageInput').files[0];
       if (qrFile) {
-        qrImage = await compressImageFile(qrFile, { maxSide: 520, quality: 0.85, maxChars: 200000 });
+        qrImage = await compressImageFile(qrFile, { maxSide: 640, quality: 0.92, maxChars: 200000, crisp: true });
       }
 
-      if (newCode) {
-        await supabaseRequest('/rest/v1/rpc/admin_update_access_code', {
+      let nextRow;
+      try {
+        const result = await supabaseRequest('/rest/v1/rpc/admin_save_settings', {
           method: 'POST',
-          body: { p_new_code: newCode }
+          body: {
+            p_new_code: newCode,
+            p_notice_title: noticeTitle,
+            p_notice_body: noticeBody,
+            p_qr_caption: qrCaption,
+            p_qr_image: qrImage || ''
+          }
         });
-        currentAccessCode = newCode;
+        nextRow = result?.settings;
+      } catch (err) {
+        if (!(err instanceof ApiError && err.code === 'PGRST202')) throw err;
+        if (newCode) {
+          await supabaseRequest('/rest/v1/rpc/admin_update_access_code', {
+            method: 'POST',
+            body: { p_new_code: newCode }
+          });
+        }
+        const settingsPayload = {
+          id: 1,
+          notice_title: noticeTitle,
+          notice_body: noticeBody,
+          qr_caption: qrCaption,
+          qr_image: qrImage || ''
+        };
+        const saved = await supabaseRequest('/rest/v1/site_settings?on_conflict=id', {
+          method: 'POST',
+          body: settingsPayload,
+          prefer: 'resolution=merge-duplicates,return=representation'
+        });
+        nextRow = Array.isArray(saved) && saved[0] ? saved[0] : settingsPayload;
       }
 
-      const settingsPayload = {
-        id: 1,
-        notice_title: String($('noticeTitleInput').value || '').trim(),
-        notice_body: String($('noticeBodyInput').value || '').trim(),
-        qr_caption: String($('qrCaptionInput').value || '').trim() || '社团群二维码',
-        qr_image: qrImage || ''
-      };
-
-      const saved = await supabaseRequest('/rest/v1/site_settings?on_conflict=id', {
-        method: 'POST',
-        body: settingsPayload,
-        prefer: 'resolution=merge-duplicates,return=representation'
-      });
-
-      const nextRow = Array.isArray(saved) && saved[0] ? saved[0] : settingsPayload;
       siteSettings = {
         ...DEFAULT_SETTINGS,
-        ...nextRow,
-        qr_image: safeImageSrc(nextRow.qr_image || '')
+        ...(nextRow || {}),
+        qr_image: safeImageSrc(nextRow?.qr_image || '')
       };
       renderCommunityBox();
       closeOverlay('settingsOverlay');
@@ -1132,6 +1514,9 @@
     } catch (err) {
       errEl.textContent = err.message || '保存设置失败';
       errEl.hidden = false;
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        await adminSignOut(true);
+      }
     } finally {
       btn.disabled = false;
       btn.textContent = '保存设置';
@@ -1150,16 +1535,20 @@
     $('gateForm').addEventListener('submit', async (event) => {
       event.preventDefault();
       $('gateError').hidden = true;
-      const code = String($('gateCodeInput').value || '').trim();
+      const code = normalizeAccessCodeInput($('gateCodeInput').value);
       if (!code) return;
 
       const btn = $('gateSubmitBtn');
       btn.disabled = true;
       btn.textContent = '验证中…';
       try {
-        const ok = await unlockPortal(code, { silent: false });
+        const ok = await unlockPortal({
+          accessCode: code,
+          remember: $('gateRemember').checked,
+          silent: false,
+          useAdminAuth: false
+        });
         if (ok) {
-          savePasscode(code, $('gateRemember').checked);
           $('gateCodeInput').value = '';
           showToast('验证通过，欢迎进入 GameBridge');
         }
@@ -1174,8 +1563,9 @@
 
     // Visitor lock button
     $('visitorLockBtn').addEventListener('click', () => {
-      clearSavedPasscode();
-      currentAccessCode = '';
+      clearSavedVisitorToken();
+      detailCache.clear();
+      detailLoadSeq += 1;
       records = [];
       unlocked = false;
       syncChromeState();
@@ -1189,6 +1579,7 @@
         showToast('当前已处于管理员模式');
         return;
       }
+      $('gateCodeInput').value = '';
       $('loginForm').reset();
       $('loginError').hidden = true;
       openOverlay('loginOverlay');
@@ -1214,10 +1605,10 @@
 
       try {
         await adminSignIn(email, password, persist);
-        const ok = await unlockPortal('', { silent: true });
+        const ok = await unlockPortal({ useAdminAuth: true, silent: true });
         if (!ok || !isAdmin) {
           await adminSignOut(true);
-          throw new Error('该账号不在管理员白名单（admin_users）中');
+          throw new ApiError('该账号不在管理员白名单（admin_users）中');
         }
         closeOverlay('loginOverlay');
         showToast('已进入管理员模式');
@@ -1306,6 +1697,7 @@
     $('editorForm').addEventListener('submit', handleEditorSubmit);
     $('clearCoverBtn').addEventListener('click', () => {
       editorCoverDraft = '';
+      editorCoverThumbDraft = '';
       $('coverImage').value = '';
       syncCoverPreviewUI();
     });
@@ -1313,7 +1705,9 @@
       const file = event.target.files[0];
       if (!file) return;
       try {
-        editorCoverDraft = await compressImageFile(file, { maxSide: 960, quality: 0.82, maxChars: 240000 });
+        const prepared = await prepareCoverImages(file);
+        editorCoverDraft = prepared.cover;
+        editorCoverThumbDraft = prepared.coverThumb;
         syncCoverPreviewUI();
       } catch (err) {
         event.target.value = '';
@@ -1331,7 +1725,7 @@
       const file = event.target.files[0];
       if (!file) return;
       try {
-        settingsQrDraft = await compressImageFile(file, { maxSide: 520, quality: 0.85, maxChars: 200000 });
+        settingsQrDraft = await compressImageFile(file, { maxSide: 640, quality: 0.92, maxChars: 200000, crisp: true });
         syncQrPreviewUI();
       } catch (err) {
         event.target.value = '';
@@ -1405,28 +1799,50 @@
       if (event.target === $('lightbox')) closeLightbox();
     });
 
-    // 管理员 30 分钟空闲自动登出保护（防止公共电脑忘记退出）
+    // 管理员 30 分钟空闲自动登出保护（先检测是否已超时再刷新时间，杜绝休眠唤醒后首次点击绕过）
     const markActivity = () => {
-      if (isAdmin) lastAdminActivityAt = Date.now();
+      if (!isAdmin) return;
+      if (isAdminIdleExpired()) {
+        void handleIdleLogout();
+        return;
+      }
+      lastAdminActivityAt = Date.now();
     };
     const checkIdleLogout = () => {
-      if (isAdmin && Date.now() - lastAdminActivityAt > IDLE_TIMEOUT_MS) {
-        adminSignOut(true).then(() => {
-          showToast('因超过 30 分钟未操作，已自动退出管理模式');
-        });
-      }
+      if (isAdminIdleExpired()) void handleIdleLogout();
     };
-    document.addEventListener('pointerdown', markActivity, { passive: true });
-    document.addEventListener('keydown', markActivity, { passive: true });
+    ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach((type) => {
+      document.addEventListener(type, markActivity, { passive: true });
+    });
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) checkIdleLogout();
     });
-    setInterval(checkIdleLogout, 60 * 1000);
+    window.addEventListener('pageshow', checkIdleLogout);
+    window.addEventListener('storage', (event) => {
+      if (event.key === SESSION_KEY && !event.newValue && isAdmin) {
+        resetAdminLocalState();
+        restoreVisitorOrGate().then(() => showToast('管理员账号已在其他标签页退出'));
+      }
+    });
+    setInterval(checkIdleLogout, 30 * 1000);
   }
 
   /* -------------------- Bootstrap -------------------- */
 
   async function init() {
+    if (isEmbeddedInFrame()) {
+      const main = document.querySelector('main');
+      if (main) {
+        main.innerHTML = `
+          <div class="empty">
+            <h1>安全提示：已阻止嵌入式访问</h1>
+            <p>为防止点击劫持攻击，GameBridge 不允许在第三方网页框架中加载。请直接在浏览器地址栏访问官方站点。</p>
+          </div>`;
+      }
+      return;
+    }
+
+    purgeLegacyPasscodes();
     bindEvents();
     syncChromeState();
 
@@ -1436,27 +1852,38 @@
       return;
     }
 
-    // 1) 若存在管理员登录态，优先尝试自动恢复管理会话
+    // 1) 若存在管理员登录态，优先尝试自动恢复管理会话（网络异常时保留会话，绝不误删）
     if (readSession()) {
       try {
-        const ok = await unlockPortal('', { silent: true });
+        const ok = await unlockPortal({ useAdminAuth: true, silent: true });
         if (ok && isAdmin) return;
-        writeSession(null);
-      } catch {
-        writeSession(null);
+        if (ok && !isAdmin) writeSession(null);
+      } catch (err) {
+        if (err instanceof ApiError && err.isNetwork) {
+          showGateView();
+          $('gateError').textContent = '网络连接异常，管理员登录态已保留，恢复网络后刷新页面即可重试';
+          $('gateError').hidden = false;
+          return;
+        }
+        if (!readSession() || err.status === 401 || err.status === 403 || err.code === 'AUTH_EXPIRED') {
+          writeSession(null);
+        }
       }
     }
 
-    // 2) 若访客此前已在本设备保存社团 QQ 群号，尝试自动验证进入
-    const savedCode = readSavedPasscode();
-    if (savedCode) {
+    // 2) 若本机保存了短期签名访客令牌，尝试免密恢复（不保存明文群号）
+    const saved = readSavedVisitorToken();
+    if (saved) {
       try {
-        const ok = await unlockPortal(savedCode, { silent: true });
+        const ok = await unlockPortal({ visitorToken: saved.token, remember: saved.persisted, silent: true });
         if (ok) return;
-        clearSavedPasscode();
-        showToast('社团群号已更新，请重新验证');
+        clearSavedVisitorToken();
+        showToast('验证状态已过期或社团群号已更新，请重新验证');
       } catch {
-        /* stay on gate view */
+        showGateView();
+        $('gateError').textContent = '网络连接异常，请检查网络后刷新重试';
+        $('gateError').hidden = false;
+        return;
       }
     }
 

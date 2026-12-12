@@ -1,10 +1,11 @@
 -- ============================================================================
--- GameBridge · Supabase 数据库与安全策略初始化脚本（加固版，可重复执行）
+-- GameBridge · Supabase 数据库与安全策略初始化脚本（第二轮加固版，可重复执行）
 --
 -- 安全提示：请将本脚本【复制到 Supabase 网页端 SQL Editor】中修改邮箱后执行，
 --          不要把真实邮箱、QQ 群号或密码提交到公开的 GitHub 仓库中！
 --          社团 QQ 群号无需写在此脚本里——初始化完成后，直接用管理员账号登录网页，
 --          在右上角「站点与群号设置」中可视化设置即可。
+-- 说明：已上线项目请直接运行 supabase/security-patch-2.sql（无需修改邮箱，不清空白名单）。
 -- ============================================================================
 
 do $$
@@ -38,6 +39,8 @@ begin
   create table if not exists public.private_settings (
     id int primary key default 1 check (id = 1),
     access_code_hash text not null default '',
+    visitor_secret text not null default encode(gen_random_bytes(32), 'hex'),
+    code_version text not null default encode(gen_random_bytes(8), 'hex'),
     updated_at timestamptz not null default now()
   );
 
@@ -59,7 +62,6 @@ create table if not exists public.site_settings (
   updated_at timestamptz not null default now()
 );
 
--- 禁止外部 https:// 外链图片，仅允许本地重编码后的 Base64 图片（阻断第三方追踪像素获取访客 IP）
 alter table public.site_settings drop constraint if exists site_settings_qr_image_check;
 alter table public.site_settings add constraint site_settings_qr_image_check check (
   char_length(qr_image) <= 220000
@@ -73,11 +75,13 @@ insert into public.site_settings (id)
 values (1)
 on conflict (id) do nothing;
 
--- 访客群号验证防爆破限流表（仅存客户端 IP 哈希及 __global__ 全局熔断计数，不存原始 IP）
+-- 访客验证限流表（仅存客户端 IP 哈希、失败计数、成功请求配额及 __global__ 错误熔断计数）
 create table if not exists public.access_attempt_logs (
   ip_hash text primary key,
   failed_count int not null default 0,
-  window_start timestamptz not null default now()
+  window_start timestamptz not null default now(),
+  request_count int not null default 0,
+  request_window_start timestamptz not null default now()
 );
 
 create table if not exists public.opportunities (
@@ -95,6 +99,7 @@ create table if not exists public.opportunities (
   contact text not null check (char_length(trim(contact)) between 1 and 160),
   description text not null check (char_length(trim(description)) between 1 and 4000),
   cover text not null default '',
+  cover_thumb text not null default '',
   status text not null default 'active' check (status in ('active', 'archived')),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
@@ -115,22 +120,32 @@ alter table public.opportunities add constraint opportunities_cover_check check 
   )
 );
 
+alter table public.opportunities drop constraint if exists opportunities_cover_thumb_check;
+alter table public.opportunities add constraint opportunities_cover_thumb_check check (
+  char_length(cover_thumb) <= 60000
+  and (
+    cover_thumb = ''
+    or cover_thumb ~ '^data:image/(webp|png|jpeg);base64,[A-Za-z0-9+/=]+$'
+  )
+);
+
 create index if not exists idx_opportunities_status_created
   on public.opportunities (status, created_at desc);
+
+create index if not exists idx_access_attempt_logs_window_start
+  on public.access_attempt_logs (window_start);
 
 -- 自动维护 updated_at 时间戳
 create or replace function public.touch_updated_at()
 returns trigger
 language plpgsql
-set search_path = public
+set search_path = public, pg_temp
 as $$
 begin
   new.updated_at := now();
   return new;
 end;
 $$;
-
-revoke all on function public.touch_updated_at() from public, anon, authenticated;
 
 drop trigger if exists trg_opportunities_updated_at on public.opportunities;
 create trigger trg_opportunities_updated_at
@@ -142,16 +157,114 @@ create trigger trg_site_settings_updated_at
 before update on public.site_settings
 for each row execute function public.touch_updated_at();
 
+-- 全面开启 RLS 与最小化策略
+alter table public.admin_users enable row level security;
+alter table public.private_settings enable row level security;
+alter table public.site_settings enable row level security;
+alter table public.access_attempt_logs enable row level security;
+alter table public.opportunities enable row level security;
+
 -- ----------------------------------------------------------------------------
--- 2. 核心鉴权函数与 RLS（行级安全策略）
+-- 2. 内部安全辅助函数（全部禁止外部 API 角色直接调用）
 -- ----------------------------------------------------------------------------
 
+-- 2.1 群号归一化：全角数字转半角，去除空白与连字符（兼容同学从 QQ 复制带空格的群号）
+create or replace function public.normalize_access_code(p_code text)
+returns text
+language plpgsql
+immutable
+set search_path = public, pg_temp
+as $$
+declare
+  v_raw text := trim(coalesce(p_code, ''));
+begin
+  if char_length(v_raw) > 128 then
+    return v_raw;
+  end if;
+  v_raw := translate(v_raw, '０１２３４５６７８９－—–', '0123456789---');
+  return regexp_replace(v_raw, '[\s\-]+', '', 'g');
+end;
+$$;
+
+-- 2.2 4096 轮加盐 SHA-256 拉伸（前置长度熔断 + 循环外预计算后缀，阻断超长输入 CPU/内存放大攻击）
+create or replace function public.hash_access_code(p_code text)
+returns text
+language plpgsql
+immutable
+set search_path = public, pg_temp
+as $$
+declare
+  v_clean text := public.normalize_access_code(p_code);
+  v_digest bytea;
+  v_suffix bytea;
+  i int;
+begin
+  if char_length(v_clean) > 64 then
+    return 'v2$rejected-too-long';
+  end if;
+  v_digest := convert_to('gamebridge-access-v2:' || v_clean, 'UTF8');
+  v_suffix := convert_to(':' || v_clean, 'UTF8');
+  for i in 1..4096 loop
+    v_digest := sha256(v_digest || v_suffix);
+  end loop;
+  return 'v2$' || encode(v_digest, 'hex');
+end;
+$$;
+
+-- 2.3 提取可信客户端 IP 哈希（优先 Cloudflare 可信头，回退 XFF 最右侧）
+create or replace function public.client_ip_hash()
+returns text
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+  v_headers jsonb := '{}'::jsonb;
+  v_xff_arr text[];
+  v_raw_ip text;
+begin
+  begin
+    v_headers := coalesce(nullif(current_setting('request.headers', true), ''), '{}')::jsonb;
+  exception when others then
+    v_headers := '{}'::jsonb;
+  end;
+
+  v_xff_arr := regexp_split_to_array(coalesce(v_headers ->> 'x-forwarded-for', ''), '\s*,\s*');
+  v_raw_ip := coalesce(
+    nullif(trim(v_headers ->> 'cf-connecting-ip'), ''),
+    nullif(trim(v_headers ->> 'x-real-ip'), ''),
+    nullif(trim(v_xff_arr[array_upper(v_xff_arr, 1)]), ''),
+    'unknown'
+  );
+  return encode(sha256(convert_to('gamebridge-client-ip:' || left(v_raw_ip, 64), 'UTF8')), 'hex');
+end;
+$$;
+
+-- 2.4 签发 HMAC-SHA256 短期访客令牌（替代前端本地明文保存 QQ 群号）
+create or replace function public.mint_visitor_token(p_secret text, p_version text, p_ttl_seconds int)
+returns text
+language plpgsql
+immutable
+set search_path = public, pg_temp
+as $$
+declare
+  v_expires bigint := extract(epoch from now())::bigint + greatest(60, least(coalesce(p_ttl_seconds, 43200), 604800));
+  v_payload text := 'gbv1.' || v_expires::text || '.' || p_version;
+begin
+  return v_payload || '.' || encode(
+    hmac(convert_to(v_payload, 'UTF8'), convert_to(p_secret, 'UTF8'), 'sha256'),
+    'hex'
+  );
+end;
+$$;
+
+-- 2.5 管理员邮箱白名单鉴权
 create or replace function public.is_admin()
 returns boolean
 language sql
 stable
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
   select
     auth.role() = 'authenticated'
@@ -162,50 +275,424 @@ as $$
     );
 $$;
 
--- 禁止匿名角色通过 PostgREST /rpc/is_admin 直接探测
-revoke all on function public.is_admin() from public, anon;
-grant execute on function public.is_admin() to authenticated;
-
--- 4096 轮迭代加盐 SHA-256 密钥拉伸（大幅提高离线/在线暴力枚举成本）
-create or replace function public.hash_access_code(p_code text)
-returns text
+-- ----------------------------------------------------------------------------
+-- 3. 统一准入校验核心（验证前置：输入正确群号的同学不受攻击者错误爆破锁定影响）
+-- ----------------------------------------------------------------------------
+create or replace function public.verify_portal_access(
+  p_access_code text default '',
+  p_visitor_token text default '',
+  p_remember boolean default false,
+  p_scope text default 'list'
+)
+returns jsonb
 language plpgsql
-immutable
-set search_path = public
+security definer
+set search_path = public, pg_temp
 as $$
 declare
-  v_clean text := trim(coalesce(p_code, ''));
-  v_digest bytea := convert_to('gamebridge-access-v2:' || v_clean, 'UTF8');
-  i int;
+  v_is_admin boolean := public.is_admin();
+  v_expected_hash text;
+  v_secret text;
+  v_version text;
+  v_settings jsonb;
+  v_ip_hash text;
+  v_method text := coalesce(current_setting('request.method', true), 'POST');
+  v_clean_code text := '';
+  v_code_matched boolean := false;
+  v_token_valid boolean := false;
+  v_parts text[];
+  v_payload text;
+  v_sig text;
+  v_row public.access_attempt_logs%rowtype;
+  v_global public.access_attempt_logs%rowtype;
+  v_now timestamptz := now();
+  v_limit int := case when p_scope = 'detail' then 80 else 300 end;
+  v_ttl int := case when p_remember then 604800 else 43200 end;
 begin
-  for i in 1..4096 loop
-    v_digest := sha256(v_digest || convert_to(':' || v_clean, 'UTF8'));
-  end loop;
-  return 'v2$' || encode(v_digest, 'hex');
+  select access_code_hash, visitor_secret, code_version
+    into v_expected_hash, v_secret, v_version
+  from public.private_settings
+  where id = 1;
+
+  if v_is_admin then
+    select to_jsonb(s) into v_settings
+    from (
+      select notice_title, notice_body, qr_image, qr_caption, updated_at
+      from public.site_settings
+      where id = 1
+    ) s;
+    return jsonb_build_object(
+      'ok', true,
+      'is_admin', true,
+      'access_code_configured', coalesce(v_expected_hash, '') <> '',
+      'visitor_token', null,
+      'settings', coalesce(v_settings, '{}'::jsonb)
+    );
+  end if;
+
+  if coalesce(v_expected_hash, '') = '' or coalesce(v_secret, '') = '' or coalesce(v_version, '') = '' then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'NOT_INITIALIZED',
+      'message', '平台尚未设置准入群号，请管理员先登录并在“站点与群号设置”中配置'
+    );
+  end if;
+
+  -- 禁止通过 GET URL 查询串提交明文群号，防止泄露到代理/浏览器历史日志
+  if v_method = 'GET' and coalesce(p_access_code, '') <> '' then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'METHOD_NOT_ALLOWED',
+      'message', '请通过平台页面输入群号验证，不要在链接中携带群号'
+    );
+  end if;
+
+  v_ip_hash := public.client_ip_hash();
+
+  -- 5% 概率抽样清理过期记录，避免每次请求都执行 DELETE 造成写放大与锁竞争
+  if random() < 0.05 then
+    delete from public.access_attempt_logs
+    where window_start < v_now - interval '15 minutes'
+      and request_window_start < v_now - interval '15 minutes';
+  end if;
+
+  -- 单 IP 成功请求吞吐上限（列表 300 次/5 分钟、详情 80 次/5 分钟，防单点爬虫拖垮免费配额）
+  select * into v_row
+  from public.access_attempt_logs
+  where ip_hash = v_ip_hash;
+
+  if found and v_row.request_window_start > v_now - interval '5 minutes' and v_row.request_count >= v_limit then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'TOO_MANY_REQUESTS',
+      'message', '当前网络请求过于频繁，请稍后再试',
+      'retry_after', greatest(1, ceil(extract(epoch from (v_row.request_window_start + interval '5 minutes' - v_now)))::int)
+    );
+  end if;
+
+  -- 1) 校验短期访客签名令牌（单次 HMAC，O(1) 开销）
+  if coalesce(p_visitor_token, '') <> '' and char_length(p_visitor_token) <= 200 then
+    v_parts := regexp_split_to_array(p_visitor_token, '\.');
+    if array_length(v_parts, 1) = 4
+       and v_parts[1] = 'gbv1'
+       and v_parts[3] = v_version
+       and v_parts[2] ~ '^\d{9,12}$' then
+      if v_parts[2]::bigint > extract(epoch from v_now)::bigint then
+        v_payload := v_parts[1] || '.' || v_parts[2] || '.' || v_parts[3];
+        v_sig := encode(hmac(convert_to(v_payload, 'UTF8'), convert_to(v_secret, 'UTF8'), 'sha256'), 'hex');
+        v_token_valid := (v_parts[4] = v_sig);
+      end if;
+    end if;
+  end if;
+
+  -- 2) 校验群号（先做长度熔断，再跑拉伸哈希；命中旧版 v1 哈希时自动无感升级）
+  if not v_token_valid then
+    v_clean_code := public.normalize_access_code(p_access_code);
+    if v_clean_code <> '' and char_length(v_clean_code) <= 64 then
+      if v_expected_hash like 'v2$%' then
+        v_code_matched := (public.hash_access_code(v_clean_code) = v_expected_hash);
+      else
+        v_code_matched := (
+          char_length(coalesce(p_access_code, '')) <= 128
+          and encode(sha256(convert_to('gamebridge-access-v1:' || trim(coalesce(p_access_code, '')), 'UTF8')), 'hex') = v_expected_hash
+        );
+        if v_code_matched then
+          update public.private_settings
+          set access_code_hash = public.hash_access_code(v_clean_code),
+              updated_at = v_now
+          where id = 1;
+        end if;
+      end if;
+    end if;
+  end if;
+
+  -- 3) 验证通过：在失败锁定判断之前放行，彻底消除攻击者恶意触发 __global__ 导致的全站 DoS
+  if v_token_valid or v_code_matched then
+    insert into public.access_attempt_logs (ip_hash, failed_count, window_start, request_count, request_window_start)
+    values (v_ip_hash, 0, v_now, 1, v_now)
+    on conflict (ip_hash) do update
+      set failed_count = 0,
+          request_count = case
+            when public.access_attempt_logs.request_window_start < v_now - interval '5 minutes' then 1
+            else public.access_attempt_logs.request_count + 1
+          end,
+          request_window_start = case
+            when public.access_attempt_logs.request_window_start < v_now - interval '5 minutes' then v_now
+            else public.access_attempt_logs.request_window_start
+          end;
+
+    select to_jsonb(s) into v_settings
+    from (
+      select notice_title, notice_body, qr_image, qr_caption, updated_at
+      from public.site_settings
+      where id = 1
+    ) s;
+
+    return jsonb_build_object(
+      'ok', true,
+      'is_admin', false,
+      'access_code_configured', true,
+      'visitor_token', public.mint_visitor_token(v_secret, v_version, v_ttl),
+      'settings', coalesce(v_settings, '{}'::jsonb)
+    );
+  end if;
+
+  -- 4) 空输入不落库、不计数
+  if v_clean_code = '' and coalesce(p_visitor_token, '') = '' then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'INVALID_CODE',
+      'message', '请输入社团 QQ 群号'
+    );
+  end if;
+
+  -- 5) 失败限流：仅拦截错误尝试（单 IP 8 次/5 分钟，全局错误熔断 50 次/5 分钟）
+  if found and v_row.window_start > v_now - interval '5 minutes' and v_row.failed_count >= 8 then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'TOO_MANY_ATTEMPTS',
+      'message', '当前网络错误尝试次数过多，请稍后再试',
+      'retry_after', greatest(1, ceil(extract(epoch from (v_row.window_start + interval '5 minutes' - v_now)))::int)
+    );
+  end if;
+
+  select * into v_global
+  from public.access_attempt_logs
+  where ip_hash = '__global__';
+
+  if found and v_global.window_start > v_now - interval '5 minutes' and v_global.failed_count >= 50 then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'TOO_MANY_ATTEMPTS',
+      'message', '检测到异常高频错误尝试，请稍后再试',
+      'retry_after', greatest(1, ceil(extract(epoch from (v_global.window_start + interval '5 minutes' - v_now)))::int)
+    );
+  end if;
+
+  -- 统一加锁顺序：先 __global__ 行、后单 IP 行，降低并发死锁概率
+  insert into public.access_attempt_logs (ip_hash, failed_count, window_start)
+  values ('__global__', 1, v_now)
+  on conflict (ip_hash) do update
+    set failed_count = case
+          when public.access_attempt_logs.window_start < v_now - interval '5 minutes' then 1
+          else public.access_attempt_logs.failed_count + 1
+        end,
+        window_start = case
+          when public.access_attempt_logs.window_start < v_now - interval '5 minutes' then v_now
+          else public.access_attempt_logs.window_start
+        end;
+
+  insert into public.access_attempt_logs (ip_hash, failed_count, window_start, request_count, request_window_start)
+  values (v_ip_hash, 1, v_now, 0, v_now)
+  on conflict (ip_hash) do update
+    set failed_count = case
+          when public.access_attempt_logs.window_start < v_now - interval '5 minutes' then 1
+          else public.access_attempt_logs.failed_count + 1
+        end,
+        window_start = case
+          when public.access_attempt_logs.window_start < v_now - interval '5 minutes' then v_now
+          else public.access_attempt_logs.window_start
+        end;
+
+  return jsonb_build_object(
+    'ok', false,
+    'error', 'INVALID_CODE',
+    'message', '社团 QQ 群号不正确，请确认后重试'
+  );
 end;
 $$;
 
--- 内部哈希函数禁止任何外部 API 角色直接通过 /rpc/hash_access_code 调用
-revoke all on function public.hash_access_code(text) from public, anon, authenticated;
+-- ----------------------------------------------------------------------------
+-- 4. 对外受控 RPC（旧签名同步删除，避免遗留可绕过的重载函数）
+-- ----------------------------------------------------------------------------
 
--- 全面开启 RLS
-alter table public.admin_users enable row level security;
-alter table public.private_settings enable row level security;
-alter table public.site_settings enable row level security;
-alter table public.access_attempt_logs enable row level security;
-alter table public.opportunities enable row level security;
+-- 4.1 门户列表：仅返回列表必需字段 + 轻量缩略图，不下发高清大图与明文联系方式
+drop function if exists public.get_portal_data(text);
+create or replace function public.get_portal_data(
+  p_access_code text default '',
+  p_visitor_token text default '',
+  p_remember boolean default false
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_auth jsonb;
+  v_items jsonb;
+begin
+  v_auth := public.verify_portal_access(p_access_code, p_visitor_token, p_remember, 'list');
+  if not coalesce((v_auth ->> 'ok')::boolean, false) then
+    return v_auth;
+  end if;
 
--- 收回默认直接表权限，仅按需授予
-revoke all on public.private_settings from anon, authenticated;
-revoke all on public.access_attempt_logs from anon, authenticated;
-revoke all on public.admin_users from anon;
-revoke all on public.opportunities from anon;
-revoke all on public.site_settings from anon;
+  if coalesce((v_auth ->> 'is_admin')::boolean, false) then
+    select coalesce(jsonb_agg(to_jsonb(o) order by o.created_at desc), '[]'::jsonb)
+    into v_items
+    from (
+      select id, company, company_type, role_category, role, recruitment,
+             cities, code, description, cover_thumb, (cover <> '') as has_cover,
+             status, created_at, updated_at
+      from public.opportunities
+      order by created_at desc
+      limit 500
+    ) o;
+  else
+    select coalesce(jsonb_agg(to_jsonb(o) order by o.created_at desc), '[]'::jsonb)
+    into v_items
+    from (
+      select id, company, company_type, role_category, role, recruitment,
+             cities, code, description, cover_thumb, (cover <> '') as has_cover,
+             status, created_at, updated_at
+      from public.opportunities
+      where status = 'active'
+      order by created_at desc
+      limit 500
+    ) o;
+  end if;
 
-grant select on public.admin_users to authenticated;
-grant select, insert, update, delete on public.opportunities to authenticated;
-grant select, insert, update on public.site_settings to authenticated;
+  return v_auth || jsonb_build_object('opportunities', v_items);
+end;
+$$;
 
+-- 4.2 单条内推详情：按需拉取高清封面与联系方式（带单 IP 详情频次限制，抑制批量爬取校友隐私）
+create or replace function public.get_opportunity_detail(
+  p_id uuid,
+  p_access_code text default '',
+  p_visitor_token text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_auth jsonb;
+  v_item jsonb;
+begin
+  v_auth := public.verify_portal_access(p_access_code, p_visitor_token, false, 'detail');
+  if not coalesce((v_auth ->> 'ok')::boolean, false) then
+    return v_auth;
+  end if;
+
+  if coalesce((v_auth ->> 'is_admin')::boolean, false) then
+    select to_jsonb(o) into v_item
+    from (
+      select id, company, company_type, role_category, role, recruitment,
+             cities, code, contact, description, cover, cover_thumb,
+             (cover <> '') as has_cover, status, created_at, updated_at
+      from public.opportunities
+      where id = p_id
+    ) o;
+  else
+    select to_jsonb(o) into v_item
+    from (
+      select id, company, company_type, role_category, role, recruitment,
+             cities, code, contact, description, cover, cover_thumb,
+             (cover <> '') as has_cover, status, created_at, updated_at
+      from public.opportunities
+      where id = p_id and status = 'active'
+    ) o;
+  end if;
+
+  if v_item is null then
+    return jsonb_build_object(
+      'ok', false,
+      'error', 'NOT_FOUND',
+      'message', '该内推不存在或已下架'
+    );
+  end if;
+
+  return v_auth || jsonb_build_object('opportunity', v_item);
+end;
+$$;
+
+-- 4.3 管理员原子保存站点设置与准入群号（单事务提交，任一步失败整体回滚）
+create or replace function public.admin_save_settings(
+  p_new_code text default '',
+  p_notice_title text default '',
+  p_notice_body text default '',
+  p_qr_caption text default '',
+  p_qr_image text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_clean text := public.normalize_access_code(p_new_code);
+  v_settings jsonb;
+begin
+  if not public.is_admin() then
+    raise exception 'FORBIDDEN';
+  end if;
+
+  if v_clean <> '' then
+    if v_clean !~ '^\d{5,20}$' then
+      raise exception '准入 QQ 群号需为 5 到 20 位数字';
+    end if;
+
+    insert into public.private_settings (id, access_code_hash, code_version, updated_at)
+    values (1, public.hash_access_code(v_clean), encode(gen_random_bytes(8), 'hex'), now())
+    on conflict (id) do update
+      set access_code_hash = excluded.access_code_hash,
+          code_version = excluded.code_version,
+          updated_at = excluded.updated_at;
+
+    delete from public.access_attempt_logs;
+  end if;
+
+  insert into public.site_settings (id, notice_title, notice_body, qr_caption, qr_image)
+  values (1, trim(coalesce(p_notice_title, '')), trim(coalesce(p_notice_body, '')), trim(coalesce(p_qr_caption, '')), coalesce(p_qr_image, ''))
+  on conflict (id) do update
+    set notice_title = excluded.notice_title,
+        notice_body = excluded.notice_body,
+        qr_caption = excluded.qr_caption,
+        qr_image = excluded.qr_image
+  returning to_jsonb(site_settings.*) into v_settings;
+
+  return jsonb_build_object(
+    'ok', true,
+    'access_code_configured', true,
+    'settings', v_settings
+  );
+end;
+$$;
+
+-- 4.4 兼容保留：单独更新准入群号（同步轮换令牌版本号）
+create or replace function public.admin_update_access_code(p_new_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_clean text := public.normalize_access_code(p_new_code);
+begin
+  if not public.is_admin() then
+    raise exception 'FORBIDDEN';
+  end if;
+
+  if v_clean !~ '^\d{5,20}$' then
+    raise exception '准入 QQ 群号需为 5 到 20 位数字';
+  end if;
+
+  insert into public.private_settings (id, access_code_hash, code_version, updated_at)
+  values (1, public.hash_access_code(v_clean), encode(gen_random_bytes(8), 'hex'), now())
+  on conflict (id) do update
+    set access_code_hash = excluded.access_code_hash,
+        code_version = excluded.code_version,
+        updated_at = excluded.updated_at;
+
+  delete from public.access_attempt_logs;
+
+  return jsonb_build_object('ok', true);
+end;
+$$;
+
+-- 行级安全策略（依赖上方 public.is_admin()）
 drop policy if exists admin_users_self_read on public.admin_users;
 create policy admin_users_self_read
   on public.admin_users
@@ -230,213 +717,37 @@ create policy site_settings_admin_all
   with check (public.is_admin());
 
 -- ----------------------------------------------------------------------------
--- 3. 受控业务 RPC 接口
+-- 5. 函数权限默认拒绝（Default-Deny）：收回 public 下所有函数外部执行权后按需放行
 -- ----------------------------------------------------------------------------
-
-create or replace function public.get_portal_data(p_access_code text default '')
-returns jsonb
-language plpgsql
-security definer
-set search_path = public
-as $$
+do $$
 declare
-  v_is_admin boolean := public.is_admin();
-  v_headers jsonb;
-  v_xff text;
-  v_xff_arr text[];
-  v_xff_last text;
-  v_raw_ip text;
-  v_ip_hash text;
-  v_attempt public.access_attempt_logs%rowtype;
-  v_global_attempt public.access_attempt_logs%rowtype;
-  v_expected_hash text;
-  v_code_matched boolean := false;
-  v_settings jsonb;
-  v_items jsonb;
+  r record;
 begin
-  select access_code_hash into v_expected_hash
-  from public.private_settings
-  where id = 1;
+  for r in
+    select p.oid::regprocedure as sig
+    from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public'
+  loop
+    execute format('revoke all on function %s from public, anon, authenticated', r.sig);
+  end loop;
+end $$;
 
-  if not v_is_admin then
-    if coalesce(v_expected_hash, '') = '' then
-      return jsonb_build_object(
-        'ok', false,
-        'error', 'NOT_INITIALIZED',
-        'message', '平台尚未设置准入群号，请管理员先登录并在“站点与群号设置”中配置'
-      );
-    end if;
-
-    begin
-      v_headers := coalesce(nullif(current_setting('request.headers', true), ''), '{}')::jsonb;
-    exception when others then
-      v_headers := '{}'::jsonb;
-    end;
-
-    -- 防 X-Forwarded-For 伪造：优先可信网关头 cf-connecting-ip / x-real-ip，回退取 XFF 最右侧代理追加 IP
-    v_xff := coalesce(v_headers ->> 'x-forwarded-for', '');
-    v_xff_arr := regexp_split_to_array(v_xff, '\s*,\s*');
-    v_xff_last := nullif(trim(v_xff_arr[array_upper(v_xff_arr, 1)]), '');
-
-    v_raw_ip := coalesce(
-      nullif(trim(v_headers ->> 'cf-connecting-ip'), ''),
-      nullif(trim(v_headers ->> 'x-real-ip'), ''),
-      v_xff_last,
-      'unknown'
-    );
-    v_ip_hash := encode(sha256(convert_to('gb-ip:' || v_raw_ip, 'UTF8')), 'hex');
-
-    delete from public.access_attempt_logs
-    where window_start < now() - interval '15 minutes';
-
-    -- 1) 全局分布式爆破熔断保护（5 分钟内全站累计失败 >= 35 次则暂停群号验证）
-    select * into v_global_attempt
-    from public.access_attempt_logs
-    where ip_hash = '__global__';
-
-    if found and v_global_attempt.window_start > now() - interval '5 minutes' and v_global_attempt.failed_count >= 35 then
-      return jsonb_build_object(
-        'ok', false,
-        'error', 'TOO_MANY_ATTEMPTS',
-        'message', '当前访问验证请求过于频繁，请 5 分钟后再试'
-      );
-    end if;
-
-    -- 2) 单 IP 防爆破限流（5 分钟内单 IP 失败 >= 8 次锁定）
-    select * into v_attempt
-    from public.access_attempt_logs
-    where ip_hash = v_ip_hash;
-
-    if found and v_attempt.window_start > now() - interval '5 minutes' and v_attempt.failed_count >= 8 then
-      return jsonb_build_object(
-        'ok', false,
-        'error', 'TOO_MANY_ATTEMPTS',
-        'message', '尝试次数过多，请 5 分钟后再试'
-      );
-    end if;
-
-    -- 支持 v2$ 拉伸哈希并向下兼容旧版 v1 哈希（命中 v1 时自动无感升级为 v2$）
-    if v_expected_hash like 'v2$%' then
-      v_code_matched := (public.hash_access_code(p_access_code) = v_expected_hash);
-    else
-      v_code_matched := (
-        encode(sha256(convert_to('gamebridge-access-v1:' || trim(coalesce(p_access_code, '')), 'UTF8')), 'hex') = v_expected_hash
-      );
-      if v_code_matched then
-        update public.private_settings
-        set access_code_hash = public.hash_access_code(p_access_code),
-            updated_at = now()
-        where id = 1;
-      end if;
-    end if;
-
-    if not v_code_matched then
-      insert into public.access_attempt_logs (ip_hash, failed_count, window_start)
-      values (v_ip_hash, 1, now())
-      on conflict (ip_hash) do update
-        set failed_count = case
-              when public.access_attempt_logs.window_start < now() - interval '5 minutes' then 1
-              else public.access_attempt_logs.failed_count + 1
-            end,
-            window_start = case
-              when public.access_attempt_logs.window_start < now() - interval '5 minutes' then now()
-              else public.access_attempt_logs.window_start
-            end;
-
-      insert into public.access_attempt_logs (ip_hash, failed_count, window_start)
-      values ('__global__', 1, now())
-      on conflict (ip_hash) do update
-        set failed_count = case
-              when public.access_attempt_logs.window_start < now() - interval '5 minutes' then 1
-              else public.access_attempt_logs.failed_count + 1
-            end,
-            window_start = case
-              when public.access_attempt_logs.window_start < now() - interval '5 minutes' then now()
-              else public.access_attempt_logs.window_start
-            end;
-
-      return jsonb_build_object(
-        'ok', false,
-        'error', 'INVALID_CODE',
-        'message', '社团 QQ 群号不正确，请确认后重试'
-      );
-    end if;
-
-    delete from public.access_attempt_logs where ip_hash = v_ip_hash;
-  end if;
-
-  select to_jsonb(s) into v_settings
-  from (
-    select notice_title, notice_body, qr_image, qr_caption, updated_at
-    from public.site_settings
-    where id = 1
-  ) s;
-
-  if v_is_admin then
-    select coalesce(jsonb_agg(to_jsonb(o) order by o.created_at desc), '[]'::jsonb)
-    into v_items
-    from (
-      select id, company, company_type, role_category, role, recruitment,
-             cities, code, contact, description, cover, status, created_at, updated_at
-      from public.opportunities
-      order by created_at desc
-      limit 500
-    ) o;
-  else
-    select coalesce(jsonb_agg(to_jsonb(o) order by o.created_at desc), '[]'::jsonb)
-    into v_items
-    from (
-      select id, company, company_type, role_category, role, recruitment,
-             cities, code, contact, description, cover, status, created_at, updated_at
-      from public.opportunities
-      where status = 'active'
-      order by created_at desc
-      limit 500
-    ) o;
-  end if;
-
-  return jsonb_build_object(
-    'ok', true,
-    'is_admin', v_is_admin,
-    'access_code_configured', coalesce(v_expected_hash, '') <> '',
-    'settings', coalesce(v_settings, '{}'::jsonb),
-    'opportunities', coalesce(v_items, '[]'::jsonb)
-  );
-end;
-$$;
-
-revoke all on function public.get_portal_data(text) from public;
-grant execute on function public.get_portal_data(text) to anon, authenticated;
-
-create or replace function public.admin_update_access_code(p_new_code text)
-returns jsonb
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  v_clean text := trim(coalesce(p_new_code, ''));
-begin
-  if not public.is_admin() then
-    raise exception 'FORBIDDEN';
-  end if;
-
-  if char_length(v_clean) < 4 or char_length(v_clean) > 32 then
-    raise exception '群号长度需在 4 到 32 个字符之间';
-  end if;
-
-  insert into public.private_settings (id, access_code_hash, updated_at)
-  values (1, public.hash_access_code(v_clean), now())
-  on conflict (id) do update
-    set access_code_hash = excluded.access_code_hash,
-        updated_at = now();
-
-  -- 更新群号后清空历史错误锁定记录
-  delete from public.access_attempt_logs;
-
-  return jsonb_build_object('ok', true);
-end;
-$$;
-
-revoke all on function public.admin_update_access_code(text) from public, anon;
+grant execute on function public.get_portal_data(text, text, boolean) to anon, authenticated;
+grant execute on function public.get_opportunity_detail(uuid, text, text) to anon, authenticated;
+grant execute on function public.is_admin() to authenticated;
+grant execute on function public.admin_save_settings(text, text, text, text, text) to authenticated;
 grant execute on function public.admin_update_access_code(text) to authenticated;
+
+-- 确保表级权限保持收紧
+revoke all on public.private_settings from anon, authenticated;
+revoke all on public.access_attempt_logs from anon, authenticated;
+revoke all on public.admin_users from anon;
+revoke all on public.opportunities from anon;
+revoke all on public.site_settings from anon;
+grant select on public.admin_users to authenticated;
+grant select, insert, update, delete on public.opportunities to authenticated;
+grant select, insert, update on public.site_settings to authenticated;
+
+-- 刷新 PostgREST Schema 缓存，使新函数与字段立即生效
+notify pgrst, 'reload schema';
