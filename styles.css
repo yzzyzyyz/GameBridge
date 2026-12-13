@@ -1176,6 +1176,23 @@ main {
   aspect-ratio: 4 / 3;
 }
 
+.poster-open .cover.has-image {
+  aspect-ratio: auto;
+  background: var(--surface);
+}
+
+.poster-open .cover.has-image::before,
+.poster-open .cover.has-image::after {
+  display: none;
+}
+
+.poster-open .cover.has-image img {
+  height: auto;
+  max-height: 76dvh;
+  object-fit: contain;
+  display: block;
+}
+
 .zoom-hint {
   display: flex;
   align-items: center;
@@ -1672,7 +1689,7 @@ main {
     position: sticky;
     top: 24px;
   }
-  .poster-open .cover {
+  .poster-open .cover:not(.has-image) {
     aspect-ratio: 3 / 4;
   }
   .detail-content {

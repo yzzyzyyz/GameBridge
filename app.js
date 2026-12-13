@@ -743,7 +743,7 @@
     if (/FORBIDDEN|row-level security|permission denied/i.test(text)) return '当前账号不在管理员白名单中或登录已过期';
     if (/5 到 20 位数字/.test(text)) return '准入 QQ 群号需为 5～20 位数字';
     if (/rate limit|too many requests|TOO_MANY/i.test(text)) return '请求过于频繁，请稍后再试';
-    if (/company_type|apply_url|opportunities_(role_category|recruitment|description|apply_url)_check/i.test(text)) return '云端数据库表结构尚未升级，请先在 Supabase SQL Editor 运行最新迁移 SQL';
+    if (/company_type|apply_url|opportunities_(role_category|recruitment|description|apply_url|cover|cover_thumb)_check/i.test(text)) return '云端数据库表结构尚未升级，请先在 Supabase SQL Editor 运行最新迁移 SQL';
     if (/violates check constraint/i.test(text)) return '填写内容未通过长度或格式校验，请检查必填项与图片大小';
     if (/Could not find the function/i.test(text)) return '云端数据库尚未执行最新安全补丁，请先在 Supabase SQL Editor 运行 security-patch-2.sql';
     if (/Failed to fetch|NetworkError/i.test(text)) return '网络连接失败，请检查网络或 config.js 中的 SUPABASE_URL';
@@ -1111,66 +1111,126 @@
     return img;
   }
 
-  function encodeImageVariant(img, { maxSide, quality, maxChars, crisp = false }) {
-    const encodeAt = (limitSide, q, preferLossless = false) => {
-      let width = img.naturalWidth || img.width;
-      let height = img.naturalHeight || img.height;
-      if (Math.max(width, height) > limitSide) {
-        const ratio = limitSide / Math.max(width, height);
-        width = Math.max(1, Math.round(width * ratio));
-        height = Math.max(1, Math.round(height * ratio));
-      }
+  function drawSteppedCanvas(source, srcX, srcY, srcW, srcH, targetW, targetH, crisp = false) {
+    let curSource = source;
+    let curX = srcX;
+    let curY = srcY;
+    let curW = srcW;
+    let curH = srcH;
 
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      ctx.imageSmoothingEnabled = !crisp;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, width, height);
-      ctx.drawImage(img, 0, 0, width, height);
-
-      if (preferLossless) {
-        const losslessWebp = canvas.toDataURL('image/webp', 1);
-        const png = canvas.toDataURL('image/png');
-        const bestLossless = losslessWebp.startsWith('data:image/webp') && losslessWebp.length <= png.length
-          ? losslessWebp
-          : png;
-        if (bestLossless.length <= maxChars) return bestLossless;
-      }
-
-      let out = canvas.toDataURL('image/webp', q);
-      if (!out.startsWith('data:image/webp')) {
-        out = canvas.toDataURL(preferLossless ? 'image/png' : 'image/jpeg', q);
-      }
-      return out;
-    };
-
-    let compressed = encodeAt(maxSide, quality, crisp);
-    if (compressed.length > maxChars) {
-      compressed = encodeAt(Math.round(maxSide * 0.72), Math.min(quality, 0.68), false);
+    while (!crisp && (curW > targetW * 2 || curH > targetH * 2)) {
+      const nextW = Math.max(targetW, Math.round(curW * 0.5));
+      const nextH = Math.max(targetH, Math.round(curH * 0.5));
+      const step = document.createElement('canvas');
+      step.width = nextW;
+      step.height = nextH;
+      const sctx = step.getContext('2d');
+      sctx.imageSmoothingEnabled = true;
+      sctx.imageSmoothingQuality = 'high';
+      sctx.drawImage(curSource, curX, curY, curW, curH, 0, 0, nextW, nextH);
+      curSource = step;
+      curX = 0;
+      curY = 0;
+      curW = nextW;
+      curH = nextH;
     }
-    if (compressed.length > maxChars) {
-      throw new Error('图片内容过于复杂，压缩后仍超出大小限制，请裁剪后重试');
-    }
-    const clean = safeImageSrc(compressed);
-    if (!clean) throw new Error('图片编码格式异常');
-    return clean;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = !crisp;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(curSource, curX, curY, curW, curH, 0, 0, targetW, targetH);
+    return canvas;
   }
 
-  async function compressImageFile(file, { maxSide = 960, quality = 0.82, maxChars = 220000, crisp = false } = {}) {
+  function encodeCanvasToDataUrl(canvas, quality, preferLossless = false, maxChars = Infinity) {
+    if (preferLossless) {
+      const losslessWebp = canvas.toDataURL('image/webp', 1);
+      const png = canvas.toDataURL('image/png');
+      const bestLossless = losslessWebp.startsWith('data:image/webp') && losslessWebp.length <= png.length
+        ? losslessWebp
+        : png;
+      if (bestLossless.length <= maxChars) return bestLossless;
+    }
+
+    let out = canvas.toDataURL('image/webp', quality);
+    if (!out.startsWith('data:image/webp')) {
+      out = canvas.toDataURL(preferLossless ? 'image/png' : 'image/jpeg', quality);
+    }
+    return out;
+  }
+
+  function encodeImageVariant(img, {
+    maxWidth = 1600,
+    maxHeight = 2560,
+    cropAspect = 0,
+    quality = 0.92,
+    maxChars = 750000,
+    crisp = false
+  }) {
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    let srcX = 0;
+    let srcY = 0;
+    let srcW = natW;
+    let srcH = natH;
+
+    if (cropAspect > 0) {
+      const currentAspect = natW / natH;
+      if (currentAspect > cropAspect) {
+        srcW = Math.max(1, Math.round(natH * cropAspect));
+        srcX = Math.floor((natW - srcW) / 2);
+      } else if (currentAspect < cropAspect) {
+        srcH = Math.max(1, Math.round(natW / cropAspect));
+        srcY = Math.floor((natH - srcH) / 2);
+      }
+    }
+
+    const fitScale = Math.min(1, maxWidth / srcW, maxHeight / srcH);
+    const baseW = Math.max(1, Math.round(srcW * fitScale));
+    const baseH = Math.max(1, Math.round(srcH * fitScale));
+
+    const dimensionScales = [1, 0.85, 0.7];
+    const qualities = crisp
+      ? [quality, 0.88, 0.8]
+      : [quality, Math.max(0.8, quality - 0.06), Math.max(0.74, quality - 0.12)];
+
+    let candidate = '';
+    for (let s = 0; s < dimensionScales.length; s += 1) {
+      const scale = dimensionScales[s];
+      const w = Math.max(1, Math.round(baseW * scale));
+      const h = Math.max(1, Math.round(baseH * scale));
+      const canvas = drawSteppedCanvas(img, srcX, srcY, srcW, srcH, w, h, crisp && s === 0);
+
+      for (let qi = 0; qi < qualities.length; qi += 1) {
+        candidate = encodeCanvasToDataUrl(canvas, qualities[qi], crisp && s === 0 && qi === 0, maxChars);
+        if (candidate.length <= maxChars) {
+          const clean = safeImageSrc(candidate);
+          if (!clean) throw new Error('图片编码格式异常');
+          return clean;
+        }
+      }
+    }
+
+    throw new Error('图片内容过于复杂，压缩后仍超出大小限制，请裁剪后重试');
+  }
+
+  async function compressImageFile(file, { maxSide = 960, quality = 0.92, maxChars = 220000, crisp = false } = {}) {
     const img = await decodeSafeImageFile(file);
     if (!img) return '';
-    return encodeImageVariant(img, { maxSide, quality, maxChars, crisp });
+    return encodeImageVariant(img, { maxWidth: maxSide, maxHeight: maxSide, quality, maxChars, crisp });
   }
 
   async function prepareCoverImages(file) {
     const img = await decodeSafeImageFile(file);
     if (!img) return { cover: '', coverThumb: '' };
     return {
-      cover: encodeImageVariant(img, { maxSide: 960, quality: 0.82, maxChars: 240000 }),
-      coverThumb: encodeImageVariant(img, { maxSide: 360, quality: 0.72, maxChars: 50000 })
+      cover: encodeImageVariant(img, { maxWidth: 1600, maxHeight: 2560, quality: 0.92, maxChars: 750000 }),
+      coverThumb: encodeImageVariant(img, { maxWidth: 960, maxHeight: 540, cropAspect: 16 / 9, quality: 0.88, maxChars: 150000 })
     };
   }
 
@@ -1509,7 +1569,7 @@
       ? `<img src="${esc(safeCover)}" alt="${esc(item.company)}内推封面"${list ? ' loading="lazy"' : ''}>`
       : `<span class="cover-company">${esc(item.company || 'GameBridge')}</span><span class="cover-word">GAMEBRIDGE · 内推机会</span>`;
 
-    return `<div class="cover ${themeClass}">${visual}</div>`;
+    return `<div class="cover ${themeClass}${safeCover ? ' has-image' : ''}">${visual}</div>`;
   }
 
   function cardCodeRowMarkup(item) {

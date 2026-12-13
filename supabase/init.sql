@@ -155,7 +155,7 @@ alter table public.opportunities add constraint opportunities_cities_check check
 
 alter table public.opportunities drop constraint if exists opportunities_cover_check;
 alter table public.opportunities add constraint opportunities_cover_check check (
-  char_length(cover) <= 260000
+  char_length(cover) <= 800000
   and (
     cover = ''
     or cover ~ '^data:image/(webp|png|jpeg);base64,[A-Za-z0-9+/=]+$'
@@ -164,7 +164,7 @@ alter table public.opportunities add constraint opportunities_cover_check check 
 
 alter table public.opportunities drop constraint if exists opportunities_cover_thumb_check;
 alter table public.opportunities add constraint opportunities_cover_thumb_check check (
-  char_length(cover_thumb) <= 60000
+  char_length(cover_thumb) <= 160000
   and (
     cover_thumb = ''
     or cover_thumb ~ '^data:image/(webp|png|jpeg);base64,[A-Za-z0-9+/=]+$'
