@@ -233,7 +233,7 @@ begin
     );
   end if;
 
-  -- 2) 拒绝携带任何 PostgREST URL 外层过滤/JSON投影/类型强转/排序/分页子句（如 ?or=...like.*\ 或 ?select=...::int）：
+  -- 2) 拒绝携带任何 PostgREST URL 外层过滤/JSON投影/类型强转/排序/分页子句（如 ?or=...like.*\、?select=pgrst_scalar::int 或 ?limit=-1）：
   --    仅截取外层 AS response_status 之后的 FROM (...) _postgrest_t 子句，避开前序 CTE 内部的参数解包语句
   if strpos(lower(v_query), 'as response_status') > 0 then
     v_outer := coalesce(
@@ -241,8 +241,8 @@ begin
       ''
     );
     if v_outer <> '' and (
-         v_outer ~ '\m(where|like|ilike|similar)\M'
-         or v_outer ~ '(->>?\s*''|#>)'
+         v_outer ~ '\m(where|order|limit|offset|like|ilike|similar)\M'
+         or v_outer ~ '(::|->>?|#>)'
        ) then
       return jsonb_build_object(
         'ok', false,
@@ -335,7 +335,8 @@ begin
     if array_length(v_parts, 1) = 4
        and v_parts[1] = 'gbv1'
        and v_parts[3] = v_version
-       and v_parts[2] ~ '^\d{9,12}$' then
+       and v_parts[2] ~ '^\d{9,12}$'
+       and v_parts[4] ~ '^[0-9a-f]{64}$' then
       if v_parts[2]::bigint > extract(epoch from v_now)::bigint then
         v_payload := v_parts[1] || '.' || v_parts[2] || '.' || v_parts[3];
         v_sig := encode(hmac(convert_to(v_payload, 'UTF8'), convert_to(v_secret, 'UTF8'), 'sha256'), 'hex');

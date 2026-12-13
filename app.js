@@ -90,6 +90,7 @@
   let lastPulseReadAt = 0;
   let adminChannel = null;
   let detailLoadSeq = 0;
+  let editLoadSeq = 0;
   let toastTimer = null;
   let searchTimer = null;
   let lastFocus = null;
@@ -324,48 +325,54 @@
   }
 
   function touchSessionActivity(atMs) {
-    try {
-      const raw = sessionStorage.getItem(SESSION_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (!parsed?.access_token) return;
-      const now = Date.now();
-      parsed.last_active_at = Math.min(Number(atMs) || now, now);
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify(parsed));
-    } catch {
-      /* ignore */
-    }
+    const now = Date.now();
+    const clamped = Math.min(Number(atMs) || now, now);
+    [sessionStorage, localStorage].forEach((store) => {
+      try {
+        const raw = store.getItem(SESSION_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!parsed?.access_token) return;
+        parsed.last_active_at = clamped;
+        store.setItem(SESSION_KEY, JSON.stringify(parsed));
+      } catch {
+        /* ignore */
+      }
+    });
   }
 
   function readSession() {
     try {
       const nowMs = Date.now();
       const pulse = readSharedPulse();
-      const fromSession = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null');
-      if (fromSession && fromSession.access_token && fromSession.refresh_token) {
-        const startedAt = Math.min(Number(fromSession.started_at) || nowMs, nowMs);
+      const validateRecord = (parsed, store, persisted) => {
+        if (!parsed || !parsed.access_token || !parsed.refresh_token) return null;
+        if (persisted) {
+          const nowSec = Math.floor(nowMs / 1000);
+          if (parsed.persisted_until && nowSec > parsed.persisted_until) {
+            store.removeItem(SESSION_KEY);
+            return null;
+          }
+        }
+        const startedAt = Math.min(Number(parsed.started_at) || nowMs, nowMs);
         if (pulse?.type === 'logout' && pulse.at >= startedAt - 1000) {
-          sessionStorage.removeItem(SESSION_KEY);
+          store.removeItem(SESSION_KEY);
           return null;
         }
-        const localActive = Math.min(Number(fromSession.last_active_at) || startedAt, nowMs);
+        const localActive = Math.min(Number(parsed.last_active_at) || startedAt, nowMs);
         const effectiveActive = pulse?.type === 'activity' ? Math.max(localActive, pulse.at) : localActive;
         if (nowMs - effectiveActive > IDLE_TIMEOUT_MS) {
-          sessionStorage.removeItem(SESSION_KEY);
+          store.removeItem(SESSION_KEY);
           return null;
         }
-        return { ...fromSession, started_at: startedAt, last_active_at: effectiveActive, persisted: false };
-      }
-      const fromLocal = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null');
-      if (fromLocal && fromLocal.access_token && fromLocal.refresh_token) {
-        const nowSec = Math.floor(nowMs / 1000);
-        if (fromLocal.persisted_until && nowSec > fromLocal.persisted_until) {
-          localStorage.removeItem(SESSION_KEY);
-          return null;
-        }
-        const startedAt = Math.min(Number(fromLocal.started_at) || nowMs, nowMs);
-        return { ...fromLocal, started_at: startedAt, persisted: true };
-      }
+        return { ...parsed, started_at: startedAt, last_active_at: effectiveActive, persisted };
+      };
+
+      const fromSession = validateRecord(JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null'), sessionStorage, false);
+      if (fromSession) return fromSession;
+
+      const fromLocal = validateRecord(JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'), localStorage, true);
+      if (fromLocal) return fromLocal;
     } catch {
       /* ignore */
     }
@@ -801,6 +808,8 @@
   function resetAdminLocalState() {
     sessionEpoch += 1;
     detailLoadSeq += 1;
+    editLoadSeq += 1;
+    lastFocus = null;
     currentDetailId = '';
     pendingRouteDetailId = '';
     savedListScrollY = 0;
@@ -916,9 +925,7 @@
     const session = readSession();
     if (isAdmin) {
       sessionStartedAt = session?.started_at || sessionStartedAt || Date.now();
-      lastAdminActivityAt = session?.persisted
-        ? Date.now()
-        : (session?.last_active_at || Date.now());
+      lastAdminActivityAt = session?.last_active_at || Date.now();
       touchSessionActivity(lastAdminActivityAt);
     }
     adminEmail = isAdmin ? (session?.email || '') : '';
@@ -1181,7 +1188,11 @@
     lastFocus = document.activeElement;
     $(id).hidden = false;
     syncBodyModalClass();
-    setTimeout(() => $(id).querySelector('input, select, textarea, button')?.focus(), 0);
+    setTimeout(() => {
+      const target = $(id).querySelector('.dialog-body input:not([type="hidden"]), .dialog-body select, .dialog-body textarea')
+        || $(id).querySelector('.dialog-footer .btn.primary, .dialog-footer .btn.danger, button');
+      target?.focus();
+    }, 0);
   }
 
   function closeOverlay(id) {
@@ -1189,8 +1200,14 @@
     if (id === 'loginOverlay') {
       $('loginPassword').value = '';
     }
+    if (id === 'editorOverlay') {
+      editLoadSeq += 1;
+    }
     syncBodyModalClass();
-    lastFocus?.focus?.();
+    if (lastFocus && lastFocus.isConnected) {
+      lastFocus.focus?.();
+    }
+    lastFocus = null;
   }
 
   function openLightbox(src, altText = '大图预览') {
@@ -1808,6 +1825,7 @@
 
   function openCreateModal() {
     if (!isAdmin || isEmbeddedInFrame()) return;
+    editLoadSeq += 1;
     $('editorForm').reset();
     $('editorId').value = '';
     $('editorTitle').textContent = '发布内推';
@@ -1825,11 +1843,14 @@
     const base = records.find((r) => r.id === id);
     if (!base) return;
 
+    const seq = ++editLoadSeq;
     let item = base;
     try {
       const full = await loadFullOpportunity(id, { force: true });
+      if (seq !== editLoadSeq || !isAdmin) return;
       if (full) item = full;
     } catch (err) {
+      if (seq !== editLoadSeq) return;
       showToast(err.message || '加载最新内推数据失败');
       if (err instanceof ApiError && (err.status === 403 || err.code === 'RLS_BLOCKED')) {
         await adminSignOut(true);
@@ -1867,15 +1888,7 @@
       ? `/rest/v1/opportunities?id=eq.${encodeURIComponent(editingId)}`
       : '/rest/v1/opportunities';
     const method = editingId ? 'PATCH' : 'POST';
-    try {
-      return await supabaseRequest(path, { method, body: payload, prefer: 'return=representation' });
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'PGRST204' && 'cover_thumb' in payload) {
-        const { cover_thumb: _omit, ...legacyPayload } = payload;
-        return supabaseRequest(path, { method, body: legacyPayload, prefer: 'return=representation' });
-      }
-      throw err;
-    }
+    return supabaseRequest(path, { method, body: payload, prefer: 'return=representation' });
   }
 
   async function handleEditorSubmit(event) {
@@ -2635,7 +2648,7 @@
       try {
         const ok = await unlockPortal({ useAdminAuth: true, silent: true });
         if (ok && isAdmin) return;
-        if (ok && !isAdmin) writeSession(null);
+        writeSession(null);
       } catch (err) {
         if (err instanceof ApiError && err.isNetwork) {
           showGateView();

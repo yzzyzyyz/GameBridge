@@ -44,7 +44,7 @@
         <form class="gate-form" id="gateForm">
           <div class="field">
             <label for="gateCodeInput">令牌</label>
-            <input id="gateCodeInput" name="accessCode" type="text" inputmode="numeric" autocomplete="off" required>
+            <input id="gateCodeInput" name="accessCode" type="text" inputmode="numeric" maxlength="32" autocomplete="off" required>
           </div>
           <div class="alert-box error" id="gateError" hidden></div>
           <button class="btn primary full-width" type="submit" id="gateSubmitBtn">验证并进入</button>
