@@ -8,6 +8,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://fnfkmmwhranqvwrtdhgq.supabase.co; object-src 'none'; frame-src 'none'; worker-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'self';">
 <meta name="theme-color" content="#f8f6f8">
 <title>GameBridge · 南哪游戏设计内推平台</title>
+<link rel="preconnect" href="https://fnfkmmwhranqvwrtdhgq.supabase.co" crossorigin>
 <link rel="icon" type="image/png" href="./logo.png">
 <link rel="stylesheet" href="./styles.css">
 </head>
@@ -32,8 +33,16 @@
 </header>
 
 <main class="shell">
+  <!-- 会话恢复加载态 -->
+  <section id="bootView" hidden>
+    <div class="boot-wrap" role="status" aria-live="polite">
+      <span class="boot-spinner" aria-hidden="true"></span>
+      <p>正在进入 GameBridge…</p>
+    </div>
+  </section>
+
   <!-- 访客准入验证页 -->
-  <section id="gateView">
+  <section id="gateView" hidden>
     <div class="gate-wrap">
       <div class="gate-card">
         <h1>欢迎来到 GameBridge</h1>

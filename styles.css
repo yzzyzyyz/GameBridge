@@ -272,7 +272,31 @@ main {
   padding-block: 28px 64px;
 }
 
-/* Visitor Gate View */
+/* Boot & Visitor Gate View */
+.boot-wrap {
+  min-height: min(60dvh, 460px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.boot-spinner {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2.5px solid var(--line);
+  border-top-color: var(--brand);
+  animation: gb-spin 0.75s linear infinite;
+}
+
+@keyframes gb-spin {
+  to { transform: rotate(360deg); }
+}
+
 .gate-wrap {
   min-height: min(68dvh, 540px);
   display: grid;

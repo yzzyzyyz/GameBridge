@@ -7,6 +7,7 @@
   const ADMIN_PULSE_KEY = 'gamebridge.admin.pulse.v1';
   const VISITOR_TOKEN_LOCAL_KEY = 'gamebridge.visitor.token.v1';
   const VISITOR_TOKEN_SESSION_KEY = 'gamebridge.visitor.token.session.v1';
+  const PORTAL_CACHE_KEY = 'gamebridge.portal.cache.v1';
   const BOOKMARK_KEY = 'gamebridge.bookmarks.v1';
   const LEGACY_PASSCODE_KEYS = ['gamebridge.visitor.code.v1', 'gamebridge.visitor.code.session.v1'];
   const MAX_PERSIST_SECONDS = 3 * 24 * 3600;
@@ -502,6 +503,82 @@
     }
   }
 
+  function clearPortalCache() {
+    try {
+      localStorage.removeItem(PORTAL_CACHE_KEY);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function writePortalCache() {
+    if (!unlocked) return;
+    const buildSnapshot = (includeThumbs) => JSON.stringify({
+      v: 1,
+      saved_at: Date.now(),
+      is_admin: isAdmin,
+      settings: {
+        notice_title: siteSettings.notice_title,
+        notice_body: siteSettings.notice_body,
+        qr_caption: siteSettings.qr_caption,
+        qr_image: includeThumbs ? siteSettings.qr_image : ''
+      },
+      opportunities: records.map((r) => ({
+        id: r.id,
+        company: r.company,
+        role_category: r.roleCategory,
+        role: r.role,
+        recruitment: r.recruitment,
+        cities: r.cities,
+        code: r.code,
+        apply_url: r.applyUrl,
+        description: r.description,
+        cover_thumb: includeThumbs ? r.coverThumb : '',
+        has_cover: r.hasCover,
+        status: r.status,
+        created_at: r.createdAt,
+        updated_at: r.updatedAt
+      }))
+    });
+
+    try {
+      localStorage.setItem(PORTAL_CACHE_KEY, buildSnapshot(true));
+    } catch {
+      try {
+        localStorage.setItem(PORTAL_CACHE_KEY, buildSnapshot(false));
+      } catch {
+        /* ignore quota errors */
+      }
+    }
+  }
+
+  function readPortalCache({ asAdmin = false } = {}) {
+    try {
+      const raw = localStorage.getItem(PORTAL_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      const savedAt = Number(parsed?.saved_at);
+      if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.opportunities) || !Number.isFinite(savedAt)) {
+        clearPortalCache();
+        return null;
+      }
+      if (Date.now() - savedAt > MAX_PERSIST_SECONDS * 1000) {
+        clearPortalCache();
+        return null;
+      }
+      if (asAdmin && !parsed.is_admin) return null;
+      const opportunities = asAdmin
+        ? parsed.opportunities
+        : parsed.opportunities.filter((item) => item && item.status === 'active');
+      return {
+        settings: parsed.settings || {},
+        opportunities
+      };
+    } catch {
+      return null;
+    }
+  }
+
   /* -------------------- Supabase HTTP Client -------------------- */
 
   function broadcastAdmin(message) {
@@ -787,6 +864,7 @@
   }
 
   function exitVisitorPortal() {
+    sessionEpoch += 1;
     detailLoadSeq += 1;
     currentDetailId = '';
     pendingRouteDetailId = '';
@@ -794,6 +872,7 @@
     backNavInFlight = false;
     openDropdownKey = '';
     clearSavedVisitorToken();
+    clearPortalCache();
     clearItemRouteHash();
     unlocked = false;
     records = [];
@@ -817,6 +896,7 @@
     backNavInFlight = false;
     sessionStartedAt = 0;
     openDropdownKey = '';
+    clearPortalCache();
     clearItemRouteHash();
     writeSession(null);
     isAdmin = false;
@@ -921,7 +1001,7 @@
     };
   }
 
-  function applyPortalPayload(data, { resetExpiry = false } = {}) {
+  function applyPortalPayload(data, { resetExpiry = false, preserveOpenDetail = false } = {}) {
     isAdmin = Boolean(data.is_admin);
     const session = readSession();
     if (isAdmin) {
@@ -938,11 +1018,18 @@
       ...(data.settings || {}),
       qr_image: safeImageSrc(data.settings?.qr_image || '')
     };
-    records = Array.isArray(data.opportunities)
+    const nextRecords = Array.isArray(data.opportunities)
       ? data.opportunities.map(normalizeRecord)
       : [];
-    detailCache.clear();
+    if (preserveOpenDetail && currentDetailId && detailCache.has(currentDetailId)) {
+      const cachedFull = detailCache.get(currentDetailId);
+      records = nextRecords.map((r) => (r.id === currentDetailId ? { ...cachedFull, ...r, contact: cachedFull.contact, cover: cachedFull.cover } : r));
+    } else {
+      records = nextRecords;
+      detailCache.clear();
+    }
     unlocked = true;
+    writePortalCache();
     syncChromeState();
     renderCommunityBox();
     render();
@@ -953,6 +1040,36 @@
         showToast('首次登录：请先设置访客准入社团 QQ 群号');
       }, 150);
     }
+  }
+
+  function hydrateFromPortalCache({ asAdmin = false, visitorToken = '' } = {}) {
+    const cached = readPortalCache({ asAdmin });
+    if (!cached) return false;
+    isAdmin = Boolean(asAdmin);
+    const session = asAdmin ? readSession() : null;
+    if (isAdmin) {
+      sessionStartedAt = session?.started_at || Date.now();
+      lastAdminActivityAt = session?.last_active_at || Date.now();
+      adminEmail = session?.email || '';
+    } else {
+      adminEmail = '';
+      currentVisitorToken = visitorToken;
+    }
+    siteSettings = {
+      ...DEFAULT_SETTINGS,
+      ...(cached.settings || {}),
+      qr_image: safeImageSrc(cached.settings?.qr_image || '')
+    };
+    records = cached.opportunities.map(normalizeRecord);
+    detailCache.clear();
+    unlocked = true;
+    syncChromeState();
+    renderCommunityBox();
+    render();
+    if (!consumePendingRoute()) {
+      showHomeView();
+    }
+    return true;
   }
 
   function formatPortalError(result) {
@@ -981,7 +1098,16 @@
     return false;
   }
 
-  async function unlockPortal({ accessCode = '', visitorToken = '', remember = true, resetExpiry = false, silent = false, useAdminAuth = false } = {}) {
+  async function unlockPortal({
+    accessCode = '',
+    visitorToken = '',
+    remember = true,
+    resetExpiry = false,
+    silent = false,
+    useAdminAuth = false,
+    backgroundRevalidate = false
+  } = {}) {
+    const reqEpoch = sessionEpoch;
     const cleanCode = normalizeAccessCodeInput(accessCode);
     const cleanToken = String(visitorToken || '').trim();
     let result;
@@ -1003,9 +1129,12 @@
       }
     }
 
+    if (reqEpoch !== sessionEpoch) return false;
+
     if (!result || !result.ok) {
       if (cleanToken && result?.error === 'INVALID_CODE') {
         clearSavedVisitorToken();
+        clearPortalCache();
       }
       if (!silent) {
         const errEl = $('gateError');
@@ -1019,6 +1148,21 @@
       legacySessionCode = cleanCode;
     }
     $('gateError').hidden = true;
+
+    if (backgroundRevalidate && unlocked) {
+      applyPortalPayload(result, { resetExpiry, preserveOpenDetail: true });
+      if (currentDetailId) {
+        const match = records.find((r) => r.id === currentDetailId && (isAdmin || r.status === 'active'));
+        if (!match) {
+          goHome();
+          showToast('该内推已下架或不存在');
+        } else if (!detailCache.has(currentDetailId)) {
+          renderDetailContent(match, { loading: match.contact === null || (match.hasCover && !match.cover) });
+        }
+      }
+      return true;
+    }
+
     savedListScrollY = 0;
     applyPortalPayload(result, { resetExpiry });
     if (!consumePendingRoute()) {
@@ -1231,7 +1375,7 @@
     if (!img) return { cover: '', coverThumb: '' };
     return {
       cover: encodeImageVariant(img, { maxWidth: 1600, maxHeight: 2560, quality: 0.92, maxChars: 750000 }),
-      coverThumb: encodeImageVariant(img, { maxWidth: 960, maxHeight: 540, cropAspect: 16 / 9, quality: 0.88, maxChars: 150000 })
+      coverThumb: encodeImageVariant(img, { maxWidth: 640, maxHeight: 360, cropAspect: 16 / 9, quality: 0.85, maxChars: 120000 })
     };
   }
 
@@ -1287,6 +1431,7 @@
   }
 
   function showActiveView(view) {
+    $('bootView').hidden = view !== 'boot';
     $('gateView').hidden = view !== 'gate';
     $('homeView').hidden = view !== 'home';
     $('detailView').hidden = view !== 'detail';
@@ -2042,6 +2187,7 @@
       } else {
         records.unshift(savedRecord);
       }
+      writePortalCache();
       closeOverlay('editorOverlay');
       render();
       if (editingId && currentDetailId === editingId) {
@@ -2080,6 +2226,7 @@
       const updated = normalizeRecord(rows[0]);
       detailCache.set(id, updated);
       records = records.map((r) => (r.id === id ? updated : r));
+      writePortalCache();
       render();
       if (currentDetailId === id) openDetail(id, { pushHistory: false });
       showToast(nextStatus === 'active' ? '已重新上架' : '已下架隐藏');
@@ -2111,6 +2258,7 @@
         }
         detailCache.delete(id);
         records = records.filter((r) => r.id !== id);
+        writePortalCache();
         closeOverlay('confirmOverlay');
         const wasViewingDeleted = currentDetailId === id;
         render();
@@ -2233,6 +2381,7 @@
         ...(nextRow || {}),
         qr_image: safeImageSrc(nextRow?.qr_image || '')
       };
+      writePortalCache();
       renderCommunityBox();
       closeOverlay('settingsOverlay');
       showToast(newCode ? '站点信息与准入群号已更新' : '站点信息已更新');
@@ -2731,39 +2880,79 @@
       return;
     }
 
-    // 1) 若存在管理员登录态，优先尝试自动恢复管理会话（网络异常时保留会话，绝不误删）
+    // 1) 若存在管理员登录态，优先快照秒开并后台静默校验（网络异常时保留会话，绝不误删）
     if (readSession()) {
+      const bootEpoch = sessionEpoch;
+      const hydrated = hydrateFromPortalCache({ asAdmin: true });
+      if (!hydrated) showActiveView('boot');
+
       try {
-        const ok = await unlockPortal({ useAdminAuth: true, silent: true });
-        if (ok && isAdmin) return;
-        writeSession(null);
+        const ok = await unlockPortal({ useAdminAuth: true, silent: true, backgroundRevalidate: hydrated });
+        if (bootEpoch !== sessionEpoch) return;
+        if (ok && isAdmin) {
+          if (window.location.hash === '#admin') clearRouteHash('#admin');
+          return;
+        }
+        resetAdminLocalState();
       } catch (err) {
+        if (bootEpoch !== sessionEpoch) return;
         if (err instanceof ApiError && err.isNetwork) {
+          if (hydrated) {
+            showToast('网络较慢，当前显示上次缓存内容');
+            return;
+          }
           showGateView();
           $('gateError').textContent = '网络连接异常，管理员登录态已保留，恢复网络后刷新页面即可重试';
           $('gateError').hidden = false;
           return;
         }
         if (!readSession() || err.status === 401 || err.status === 403 || err.code === 'AUTH_EXPIRED') {
-          writeSession(null);
+          resetAdminLocalState();
+        } else if (hydrated) {
+          showToast('服务暂时繁忙，当前显示上次缓存内容');
+          return;
+        } else {
+          showGateView();
+          $('gateError').textContent = err.message || '服务暂时不可用，请稍后刷新重试';
+          $('gateError').hidden = false;
+          return;
         }
       }
     }
 
-    // 2) 若本机保存了短期签名访客令牌，尝试免密恢复（不保存明文群号）
+    // 2) 若本机保存了短期签名访客令牌，优先快照秒开并后台静默刷新（不保存明文群号）
     const saved = readSavedVisitorToken();
     if (saved) {
+      const bootEpoch = sessionEpoch;
+      const hydrated = hydrateFromPortalCache({ asAdmin: false, visitorToken: saved.token });
+      if (!hydrated) showActiveView('boot');
+      if (hydrated && window.location.hash === '#admin' && !isAdmin) {
+        openOverlay('loginOverlay');
+      }
+
       try {
-        const ok = await unlockPortal({ visitorToken: saved.token, remember: saved.persisted, silent: true });
+        const ok = await unlockPortal({
+          visitorToken: saved.token,
+          remember: saved.persisted,
+          silent: true,
+          backgroundRevalidate: hydrated
+        });
+        if (bootEpoch !== sessionEpoch) return;
         if (ok) {
-          if (window.location.hash === '#admin' && !isAdmin) {
+          if (window.location.hash === '#admin' && !isAdmin && $('loginOverlay').hidden) {
             openOverlay('loginOverlay');
           }
           return;
         }
-        clearSavedVisitorToken();
+        exitVisitorPortal();
         showToast('验证状态已过期或社团群号已更新，请重新验证');
+        return;
       } catch {
+        if (bootEpoch !== sessionEpoch) return;
+        if (hydrated) {
+          showToast('网络较慢，当前显示上次缓存内容');
+          return;
+        }
         showGateView();
         $('gateError').textContent = '网络连接异常，请检查网络后刷新重试';
         $('gateError').hidden = false;
