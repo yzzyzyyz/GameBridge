@@ -126,13 +126,17 @@ begin
   end loop;
 end $$;
 
+update public.opportunities set role_category = '岗位不限' where role_category = '不限';
+update public.opportunities set recruitment = array_replace(recruitment, '不限', '招聘类型不限') where '不限' = any(recruitment);
+update public.opportunities set cities = array_replace(cities, '不限', 'Base不限') where '不限' = any(cities);
+
 alter table public.opportunities add constraint opportunities_role_category_check check (
-  role_category in ('策划', '技术', '产品', '设计', '运营', '市场', '职能', '其他', '不限')
+  role_category in ('策划', '技术', '产品', '设计', '运营', '市场', '职能', '其他', '岗位不限')
 );
 
 alter table public.opportunities add constraint opportunities_recruitment_check check (
   cardinality(recruitment) between 1 and 5
-  and recruitment <@ array['实习', '校招', '社招', '其他', '不限']::text[]
+  and recruitment <@ array['实习', '校招', '社招', '其他', '招聘类型不限']::text[]
 );
 
 alter table public.opportunities add constraint opportunities_description_check check (
