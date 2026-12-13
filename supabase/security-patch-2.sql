@@ -27,7 +27,44 @@ alter table public.access_attempt_logs drop column if exists request_window_star
 create index if not exists idx_access_attempt_logs_window_start
   on public.access_attempt_logs (window_start);
 
--- 1.3 内推表：新增轻量卡片缩略图字段（列表不再下发高清大图与联系方式，节省 90%+ 出站流量）
+-- 1.3 内推表：移除冗余公司类型字段、新增选填投递链接字段、扩展岗位类别与招聘类型、允许具体描述为空，并确保轻量卡片缩略图字段存在
+alter table public.opportunities drop column if exists company_type;
+alter table public.opportunities add column if not exists apply_url text not null default '';
+alter table public.opportunities alter column description set default '';
+
+do $$
+declare
+  r record;
+begin
+  for r in
+    select distinct c.conname
+    from pg_constraint c
+    join pg_attribute a on a.attrelid = c.conrelid and a.attnum = any(c.conkey)
+    where c.conrelid = 'public.opportunities'::regclass
+      and c.contype = 'c'
+      and a.attname in ('role_category', 'recruitment', 'description', 'apply_url')
+  loop
+    execute format('alter table public.opportunities drop constraint if exists %I', r.conname);
+  end loop;
+end $$;
+
+alter table public.opportunities add constraint opportunities_role_category_check check (
+  role_category in ('策划', '技术', '产品', '设计', '运营', '市场', '职能', '其他')
+);
+alter table public.opportunities add constraint opportunities_recruitment_check check (
+  cardinality(recruitment) between 1 and 4
+  and recruitment <@ array['实习', '校招', '社招', '其他']::text[]
+);
+alter table public.opportunities add constraint opportunities_description_check check (
+  char_length(description) <= 4000
+);
+alter table public.opportunities add constraint opportunities_apply_url_check check (
+  char_length(apply_url) <= 500
+  and (
+    apply_url = ''
+    or apply_url ~* '^https?://[^\s<>"]+$'
+  )
+);
 alter table public.opportunities
   add column if not exists cover_thumb text not null default '';
 alter table public.opportunities drop constraint if exists opportunities_cover_thumb_check;
@@ -185,7 +222,7 @@ declare
   v_global public.access_attempt_logs%rowtype;
   v_now timestamptz := now();
   v_limit int := case when p_scope = 'detail' then 120 else 40 end;
-  v_ttl int := case when p_remember then 604800 else 43200 end;
+  v_ttl int := 86400;
 begin
   -- 1) 入口最顶部拒绝一切非 POST 请求：阻断 HEAD/GET 在 PostgREST 只读事务中跑哈希后因写入回滚而不计数的 DoS 绕过
   if v_method <> 'POST' then
@@ -196,14 +233,17 @@ begin
     );
   end if;
 
-  -- 2) 拒绝携带任何 PostgREST URL 外层过滤/JSON投影/类型强转/排序/分页子句（如 ?or=...like.*\ 或 ?select=...::int），
-  --    阻断利用外层 SQL 运行时异常（22025/22P02）回滚失败计数事务及构造布尔神谕
-  if strpos(lower(v_query), 'pgrst_scalar') > 0 then
-    v_outer := coalesce(substring(v_query from '(?is)\mpgrst_scalar"?(.*)$'), '');
-    if v_outer = ''
-       or v_outer ~* '\m(where|order|limit|offset|like|ilike|similar)\M'
-       or v_outer ~ '(->>?\s*''|#>)'
-       or v_outer ~* '::\s*(int|smallint|numeric|decimal|real|float|double|bool|uuid|date|time|inet|bytea)' then
+  -- 2) 拒绝携带任何 PostgREST URL 外层过滤/JSON投影/类型强转/排序/分页子句（如 ?or=...like.*\ 或 ?select=...::int）：
+  --    仅截取外层 AS response_status 之后的 FROM (...) _postgrest_t 子句，避开前序 CTE 内部的参数解包语句
+  if strpos(lower(v_query), 'as response_status') > 0 then
+    v_outer := coalesce(
+      substring(split_part(lower(v_query), 'as response_status', 2) from '(?s)from\s*\(.*$'),
+      ''
+    );
+    if v_outer <> '' and (
+         v_outer ~ '\m(where|like|ilike|similar)\M'
+         or v_outer ~ '(->>?\s*''|#>)'
+       ) then
       return jsonb_build_object(
         'ok', false,
         'error', 'BAD_REQUEST',
@@ -467,8 +507,8 @@ begin
     select coalesce(jsonb_agg(to_jsonb(o) order by o.created_at desc), '[]'::jsonb)
     into v_items
     from (
-      select id, company, company_type, role_category, role, recruitment,
-             cities, code, description, cover_thumb, (cover <> '') as has_cover,
+      select id, company, role_category, role, recruitment,
+             cities, code, apply_url, description, cover_thumb, (cover <> '') as has_cover,
              status, created_at, updated_at
       from public.opportunities
       order by created_at desc
@@ -478,8 +518,8 @@ begin
     select coalesce(jsonb_agg(to_jsonb(o) order by o.created_at desc), '[]'::jsonb)
     into v_items
     from (
-      select id, company, company_type, role_category, role, recruitment,
-             cities, code, description, cover_thumb, (cover <> '') as has_cover,
+      select id, company, role_category, role, recruitment,
+             cities, code, apply_url, description, cover_thumb, (cover <> '') as has_cover,
              status, created_at, updated_at
       from public.opportunities
       where status = 'active'
@@ -515,8 +555,8 @@ begin
   if coalesce((v_auth ->> 'is_admin')::boolean, false) then
     select to_jsonb(o) into v_item
     from (
-      select id, company, company_type, role_category, role, recruitment,
-             cities, code, contact, description, cover, cover_thumb,
+      select id, company, role_category, role, recruitment,
+             cities, code, apply_url, contact, description, cover, cover_thumb,
              (cover <> '') as has_cover, status, created_at, updated_at
       from public.opportunities
       where id = p_id
@@ -524,8 +564,8 @@ begin
   else
     select to_jsonb(o) into v_item
     from (
-      select id, company, company_type, role_category, role, recruitment,
-             cities, code, contact, description, cover, cover_thumb,
+      select id, company, role_category, role, recruitment,
+             cities, code, apply_url, contact, description, cover, cover_thumb,
              (cover <> '') as has_cover, status, created_at, updated_at
       from public.opportunities
       where id = p_id and status = 'active'

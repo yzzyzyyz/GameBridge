@@ -7,8 +7,10 @@
   const ADMIN_PULSE_KEY = 'gamebridge.admin.pulse.v1';
   const VISITOR_TOKEN_LOCAL_KEY = 'gamebridge.visitor.token.v1';
   const VISITOR_TOKEN_SESSION_KEY = 'gamebridge.visitor.token.session.v1';
+  const BOOKMARK_KEY = 'gamebridge.bookmarks.v1';
   const LEGACY_PASSCODE_KEYS = ['gamebridge.visitor.code.v1', 'gamebridge.visitor.code.session.v1'];
-  const MAX_PERSIST_SECONDS = 7 * 24 * 3600;
+  const MAX_PERSIST_SECONDS = 3 * 24 * 3600;
+  const VISITOR_PERSIST_SECONDS = 24 * 3600;
   const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
   const REQUEST_TIMEOUT_MS = 15000;
   const MAX_IMAGE_PIXELS = 40 * 1000 * 1000;
@@ -38,11 +40,12 @@
       .replace(/[\s\-－—–]+/g, '');
   }
 
+  const PRESET_CITIES = ['上海', '北京', '深圳', '杭州', '广州', '成都', '南京', '远程'];
+
   const BASE_GROUPS = {
-    companyType: { title: '公司类型', options: ['游戏研发', '游戏发行', '独立工作室', '平台与服务'] },
-    roleCategory: { title: '招聘岗位', options: ['技术', '产品', '设计', '运营', '市场', '职能'] },
-    cities: { title: 'Base / 工作城市', options: ['上海', '北京', '深圳', '杭州', '广州', '成都', '南京', '远程'] },
-    recruitment: { title: '招聘类型', options: ['实习', '校招', '社招'] }
+    roleCategory: { title: '岗位', options: ['策划', '技术', '产品', '设计', '运营', '市场', '职能', '其他'] },
+    cities: { title: 'Base', options: [...PRESET_CITIES, '其他'] },
+    recruitment: { title: '招聘类型', options: ['实习', '校招', '社招', '其他'] }
   };
 
   const DEFAULT_SETTINGS = {
@@ -64,9 +67,16 @@
   let currentVisitorToken = '';
   let legacySessionCode = '';
   let currentDetailId = '';
+  let pendingRouteDetailId = '';
+  let savedListScrollY = 0;
+  let backNavInFlight = false;
   let adminStatusFilter = 'all';
+  let sortBy = 'newest';
+  let bookmarkOnly = false;
   let query = '';
-  let filters = { companyType: [], roleCategory: [], cities: [], recruitment: [] };
+  let filters = { roleCategory: [], cities: [], recruitment: [] };
+  let openDropdownKey = '';
+  let bookmarks = new Set();
   let editorCoverDraft = '';
   let editorCoverThumbDraft = '';
   let settingsQrDraft = '';
@@ -79,13 +89,13 @@
   let lastActivityBroadcastAt = 0;
   let lastPulseReadAt = 0;
   let adminChannel = null;
-  let detailContactRevealed = false;
   let detailLoadSeq = 0;
   let toastTimer = null;
   let searchTimer = null;
   let lastFocus = null;
   const tabId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   const detailCache = new Map();
+  const copyFeedbackTimers = new WeakMap();
 
   const $ = (id) => document.getElementById(id);
 
@@ -117,24 +127,6 @@
     return `${prefix}***${domain}`;
   }
 
-  function maskContact(contact) {
-    const raw = String(contact || '').trim();
-    if (!raw) return '';
-    const sepMatch = raw.match(/^([^:：]{1,8}[:：]\s*)(.+)$/);
-    const prefix = sepMatch ? sepMatch[1] : '';
-    const body = sepMatch ? sepMatch[2].trim() : raw;
-    if (body.includes('@')) {
-      return prefix + maskEmail(body);
-    }
-    if (body.length <= 3) {
-      return `${prefix}${body.slice(0, 1)}***`;
-    }
-    if (body.length <= 6) {
-      return `${prefix}${body.slice(0, 2)}***${body.slice(-1)}`;
-    }
-    return `${prefix}${body.slice(0, 2)}****${body.slice(-2)}`;
-  }
-
   function isConfigured() {
     return Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
   }
@@ -156,20 +148,159 @@
     toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
   }
 
-  async function copyText(value) {
+  function scrollToY(top, smooth = false) {
+    const y = Math.max(0, Number(top) || 0);
+    if (smooth) {
+      try {
+        window.scrollTo({ top: y, behavior: 'smooth' });
+        return;
+      } catch {
+        /* fallback for older WebViews */
+      }
+    }
+    window.scrollTo(0, y);
+  }
+
+  async function copyText(value, triggerBtn = null, toastMessage = '已复制到剪贴板') {
+    const str = String(value ?? '');
+    if (!str) return;
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(value);
+      await navigator.clipboard.writeText(str);
+      copied = true;
     } catch {
       const area = document.createElement('textarea');
-      area.value = value;
+      area.value = str;
       area.className = 'sr-only';
       area.setAttribute('readonly', '');
       document.body.appendChild(area);
-      area.select();
-      document.execCommand('copy');
-      area.remove();
+      try {
+        area.select();
+        copied = Boolean(document.execCommand('copy'));
+      } catch {
+        copied = false;
+      } finally {
+        area.remove();
+      }
     }
-    showToast('已复制到剪贴板');
+    if (!copied) {
+      showToast('当前环境不支持自动复制，请长按手动复制');
+      return;
+    }
+    if (triggerBtn && triggerBtn instanceof HTMLElement) {
+      const labelEl = triggerBtn.querySelector('[data-copy-label]') || triggerBtn;
+      if (!triggerBtn.dataset.origLabel) {
+        triggerBtn.dataset.origLabel = labelEl.textContent || '复制';
+      }
+      clearTimeout(copyFeedbackTimers.get(triggerBtn));
+      labelEl.textContent = '已复制';
+      triggerBtn.classList.add('is-copied');
+      const timer = setTimeout(() => {
+        labelEl.textContent = triggerBtn.dataset.origLabel || '复制';
+        triggerBtn.classList.remove('is-copied');
+      }, 1500);
+      copyFeedbackTimers.set(triggerBtn, timer);
+    }
+    showToast(toastMessage);
+  }
+
+  function parseTimeMs(iso) {
+    const ms = Date.parse(String(iso || ''));
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  function formatFullDate(iso) {
+    const ms = parseTimeMs(iso);
+    if (!ms) return '—';
+    const d = new Date(ms);
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+  }
+
+  function normalizeApplyUrl(raw) {
+    let text = String(raw || '').trim();
+    if (!text) return '';
+    if (!/^https?:\/\//i.test(text) && /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+([/?#].*)?$/.test(text)) {
+      text = `https://${text}`;
+    }
+    try {
+      const parsed = new URL(text);
+      if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && !parsed.username && !parsed.password && parsed.hostname.includes('.')) {
+        return parsed.href;
+      }
+    } catch {
+      /* invalid */
+    }
+    return null;
+  }
+
+  function safeExternalUrl(raw) {
+    return normalizeApplyUrl(raw) || '';
+  }
+
+  function formatShortUrl(url) {
+    const short = String(url || '').replace(/^https?:\/\//i, '').replace(/\/$/, '');
+    return short.length > 24 ? `${short.slice(0, 22)}…` : short;
+  }
+
+  function parseRouteHash() {
+    const h = String(window.location.hash || '');
+    if (h === '#admin') return { type: 'admin', id: '' };
+    const m = h.match(/^#item-([0-9a-zA-Z-]{1,64})$/);
+    if (m) return { type: 'detail', id: m[1].toLowerCase() };
+    return { type: 'home', id: '' };
+  }
+
+  function clearRouteHash(prefix = '#item-') {
+    if (window.location.hash.startsWith(prefix)) {
+      history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+    }
+  }
+
+  function clearItemRouteHash() {
+    clearRouteHash('#item-');
+  }
+
+  function readBookmarks() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(BOOKMARK_KEY) || '[]');
+      if (!Array.isArray(raw)) return new Set();
+      return new Set(
+        raw
+          .filter((id) => typeof id === 'string' && id.length > 0 && id.length <= 64)
+          .slice(-500)
+      );
+    } catch {
+      return new Set();
+    }
+  }
+
+  function writeBookmarks() {
+    try {
+      localStorage.setItem(BOOKMARK_KEY, JSON.stringify([...bookmarks].slice(-500)));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function bookmarkSvg() {
+    return '<svg viewBox="0 0 24 24" aria-hidden="true"><path class="bookmark-shape" d="M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1z"/></svg>';
+  }
+
+  function chevronSvg() {
+    return '<svg class="filter-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+  }
+
+  function checkSvg() {
+    return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7"/></svg>';
+  }
+
+  function externalLinkSvg() {
+    return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>';
   }
 
   /* -------------------- Storage Helpers -------------------- */
@@ -251,7 +382,7 @@
       const existing = readSession();
       const shouldPersist = typeof persistOption === 'boolean'
         ? persistOption
-        : Boolean(existing?.persisted);
+        : (existing ? Boolean(existing.persisted) : true);
       const nowMs = Date.now();
       const now = Math.floor(nowMs / 1000);
       const expiresAt = session.expires_at
@@ -305,28 +436,48 @@
 
   function readSavedVisitorToken() {
     try {
-      const fromSession = sessionStorage.getItem(VISITOR_TOKEN_SESSION_KEY);
-      if (isVisitorTokenFresh(fromSession)) return { token: fromSession, persisted: false };
-      const fromLocal = localStorage.getItem(VISITOR_TOKEN_LOCAL_KEY);
-      if (isVisitorTokenFresh(fromLocal)) return { token: fromLocal, persisted: true };
+      const now = Math.floor(Date.now() / 1000);
+      const raw = localStorage.getItem(VISITOR_TOKEN_LOCAL_KEY) || sessionStorage.getItem(VISITOR_TOKEN_SESSION_KEY);
+      if (!raw) return null;
+      if (raw.startsWith('{')) {
+        const parsed = JSON.parse(raw);
+        if (!parsed?.token || !isVisitorTokenFresh(parsed.token)) {
+          clearSavedVisitorToken();
+          return null;
+        }
+        if (parsed.saved_until && now > Number(parsed.saved_until)) {
+          clearSavedVisitorToken();
+          return null;
+        }
+        return {
+          token: parsed.token,
+          savedUntil: Number(parsed.saved_until) || (now + VISITOR_PERSIST_SECONDS),
+          persisted: true
+        };
+      }
+      if (isVisitorTokenFresh(raw)) {
+        return { token: raw, savedUntil: now + VISITOR_PERSIST_SECONDS, persisted: true };
+      }
+      clearSavedVisitorToken();
     } catch {
       /* ignore */
     }
     return null;
   }
 
-  function saveVisitorToken(token, remember) {
+  function saveVisitorToken(token, { resetExpiry = false } = {}) {
     if (!isVisitorTokenFresh(token)) return;
     currentVisitorToken = token;
     legacySessionCode = '';
     try {
-      if (remember) {
-        localStorage.setItem(VISITOR_TOKEN_LOCAL_KEY, token);
-        sessionStorage.removeItem(VISITOR_TOKEN_SESSION_KEY);
-      } else {
-        sessionStorage.setItem(VISITOR_TOKEN_SESSION_KEY, token);
-        localStorage.removeItem(VISITOR_TOKEN_LOCAL_KEY);
-      }
+      const now = Math.floor(Date.now() / 1000);
+      const existing = resetExpiry ? null : readSavedVisitorToken();
+      const savedUntil = existing?.savedUntil || (now + VISITOR_PERSIST_SECONDS);
+      localStorage.setItem(VISITOR_TOKEN_LOCAL_KEY, JSON.stringify({
+        token,
+        saved_until: savedUntil
+      }));
+      sessionStorage.removeItem(VISITOR_TOKEN_SESSION_KEY);
     } catch {
       /* ignore */
     }
@@ -585,6 +736,7 @@
     if (/FORBIDDEN|row-level security|permission denied/i.test(text)) return '当前账号不在管理员白名单中或登录已过期';
     if (/5 到 20 位数字/.test(text)) return '准入 QQ 群号需为 5～20 位数字';
     if (/rate limit|too many requests|TOO_MANY/i.test(text)) return '请求过于频繁，请稍后再试';
+    if (/company_type|apply_url|opportunities_(role_category|recruitment|description|apply_url)_check/i.test(text)) return '云端数据库表结构尚未升级，请先在 Supabase SQL Editor 运行最新迁移 SQL';
     if (/violates check constraint/i.test(text)) return '填写内容未通过长度或格式校验，请检查必填项与图片大小';
     if (/Could not find the function/i.test(text)) return '云端数据库尚未执行最新安全补丁，请先在 Supabase SQL Editor 运行 security-patch-2.sql';
     if (/Failed to fetch|NetworkError/i.test(text)) return '网络连接失败，请检查网络或 config.js 中的 SUPABASE_URL';
@@ -617,12 +769,45 @@
     return data;
   }
 
+  function clearPortalDom() {
+    ['cards', 'detailContent', 'detailMemberActions', 'detailAdminActions', 'filterBar', 'activeFilters', 'resultCount'].forEach((id) => {
+      const el = $(id);
+      if (el) el.innerHTML = '';
+    });
+    $('activeFilters').hidden = true;
+    $('resetAll').hidden = true;
+  }
+
+  function exitVisitorPortal() {
+    detailLoadSeq += 1;
+    currentDetailId = '';
+    pendingRouteDetailId = '';
+    savedListScrollY = 0;
+    backNavInFlight = false;
+    openDropdownKey = '';
+    clearSavedVisitorToken();
+    clearItemRouteHash();
+    unlocked = false;
+    records = [];
+    detailCache.clear();
+    if (!$('lightbox').hidden) closeLightbox();
+    if (!$('loginOverlay').hidden) closeOverlay('loginOverlay');
+    clearPortalDom();
+    $('gateError').hidden = true;
+    syncChromeState();
+    showGateView();
+  }
+
   function resetAdminLocalState() {
     sessionEpoch += 1;
     detailLoadSeq += 1;
     currentDetailId = '';
-    detailContactRevealed = false;
+    pendingRouteDetailId = '';
+    savedListScrollY = 0;
+    backNavInFlight = false;
     sessionStartedAt = 0;
+    openDropdownKey = '';
+    clearItemRouteHash();
     writeSession(null);
     isAdmin = false;
     adminEmail = '';
@@ -640,9 +825,7 @@
     $('settingsForm').reset();
     syncCoverPreviewUI();
     syncQrPreviewUI();
-    $('detailContent').innerHTML = '';
-    $('detailAdminActions').innerHTML = '';
-    $('cards').innerHTML = '';
+    clearPortalDom();
     syncChromeState();
     showGateView();
   }
@@ -711,12 +894,12 @@
     return {
       id: String(row.id || ''),
       company: String(row.company || '').trim(),
-      companyType: String(row.company_type ?? row.companyType ?? '').trim(),
       roleCategory: String(row.role_category ?? row.roleCategory ?? '').trim(),
       role: String(row.role || '').trim(),
       recruitment: Array.isArray(row.recruitment) ? row.recruitment.map((v) => String(v).trim()).filter(Boolean) : [],
       cities: Array.isArray(row.cities) ? row.cities.map((v) => String(v).trim()).filter(Boolean) : [],
       code: String(row.code || '').trim(),
+      applyUrl: safeExternalUrl(row.apply_url ?? row.applyUrl ?? ''),
       contact: row.contact === undefined || row.contact === null ? null : String(row.contact || '').trim(),
       description: String(row.description || '').trim(),
       cover: safeImageSrc(row.cover || ''),
@@ -728,7 +911,7 @@
     };
   }
 
-  function applyPortalPayload(data, { remember = false } = {}) {
+  function applyPortalPayload(data, { resetExpiry = false } = {}) {
     isAdmin = Boolean(data.is_admin);
     const session = readSession();
     if (isAdmin) {
@@ -740,8 +923,7 @@
     }
     adminEmail = isAdmin ? (session?.email || '') : '';
     if (!isAdmin && typeof data.visitor_token === 'string' && data.visitor_token) {
-      const keepPersisted = remember || Boolean(readSavedVisitorToken()?.persisted);
-      saveVisitorToken(data.visitor_token, keepPersisted);
+      saveVisitorToken(data.visitor_token, { resetExpiry });
     }
     siteSettings = {
       ...DEFAULT_SETTINGS,
@@ -756,7 +938,6 @@
     syncChromeState();
     renderCommunityBox();
     render();
-    renderFilters();
 
     if (isAdmin && data.access_code_configured === false) {
       setTimeout(() => {
@@ -776,7 +957,23 @@
     return base;
   }
 
-  async function unlockPortal({ accessCode = '', visitorToken = '', remember = false, silent = false, useAdminAuth = false } = {}) {
+  function consumePendingRoute() {
+    const route = parseRouteHash();
+    const targetId = pendingRouteDetailId || (route.type === 'detail' ? route.id : '');
+    pendingRouteDetailId = '';
+    if (!targetId) return false;
+    const match = records.find((r) => r.id.toLowerCase() === targetId && (isAdmin || r.status === 'active'));
+    if (match) {
+      savedListScrollY = 0;
+      openDetail(match.id, { pushHistory: false });
+      return true;
+    }
+    clearItemRouteHash();
+    showToast('该内推链接已下架或不存在');
+    return false;
+  }
+
+  async function unlockPortal({ accessCode = '', visitorToken = '', remember = true, resetExpiry = false, silent = false, useAdminAuth = false } = {}) {
     const cleanCode = normalizeAccessCodeInput(accessCode);
     const cleanToken = String(visitorToken || '').trim();
     let result;
@@ -814,8 +1011,11 @@
       legacySessionCode = cleanCode;
     }
     $('gateError').hidden = true;
-    applyPortalPayload(result, { remember });
-    showHomeView();
+    savedListScrollY = 0;
+    applyPortalPayload(result, { resetExpiry });
+    if (!consumePendingRoute()) {
+      showHomeView();
+    }
     return true;
   }
 
@@ -851,18 +1051,14 @@
       }
       if (!result?.ok || !result.opportunity) {
         if (result?.error === 'INVALID_CODE') {
-          clearSavedVisitorToken();
-          unlocked = false;
-          records = [];
-          syncChromeState();
-          showGateView();
+          exitVisitorPortal();
           $('gateError').textContent = '验证状态已过期或群号已更新，请重新输入社团 QQ 群号';
           $('gateError').hidden = false;
         }
         throw new ApiError(formatPortalError(result), { code: String(result?.error || '') });
       }
       if (result.visitor_token) {
-        saveVisitorToken(result.visitor_token, Boolean(readSavedVisitorToken()?.persisted));
+        saveVisitorToken(result.visitor_token, { resetExpiry: false });
       }
       full = normalizeRecord(result.opportunity);
     }
@@ -980,6 +1176,8 @@
   }
 
   function openOverlay(id) {
+    openDropdownKey = '';
+    if (unlocked) renderFilterBar(activeBookmarkCount());
     lastFocus = document.activeElement;
     $(id).hidden = false;
     syncBodyModalClass();
@@ -1010,34 +1208,30 @@
     syncBodyModalClass();
   }
 
+  function showActiveView(view) {
+    $('gateView').hidden = view !== 'gate';
+    $('homeView').hidden = view !== 'home';
+    $('detailView').hidden = view !== 'detail';
+  }
+
   function showGateView() {
     detailLoadSeq += 1;
     $('gateCodeInput').value = '';
-    $('gateView').hidden = false;
-    $('homeView').hidden = true;
-    $('detailView').hidden = true;
+    showActiveView('gate');
     currentDetailId = '';
   }
 
   function showHomeView() {
-    $('gateView').hidden = true;
-    $('detailView').hidden = true;
-    $('homeView').hidden = false;
+    showActiveView('home');
     currentDetailId = '';
   }
 
   function syncChromeState() {
+    $('visitorLogoutBtn').hidden = !unlocked || isAdmin;
     $('adminTopbar').hidden = !isAdmin;
-    $('adminStatusTabs').hidden = !isAdmin;
     $('detailAdminActions').hidden = !isAdmin;
     const masked = maskEmail(adminEmail);
     $('adminBadge').textContent = masked ? `管理模式 · ${masked}` : '管理员模式';
-    $('footerAdminBtn').textContent = isAdmin ? '已登录管理端' : '管理员入口';
-    $('visitorLockBtn').hidden = !unlocked || isAdmin;
-
-    document.querySelectorAll('[data-status-tab]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.statusTab === adminStatusFilter);
-    });
   }
 
   function renderCommunityBox() {
@@ -1055,49 +1249,240 @@
     }
   }
 
-  function dynamicGroups() {
-    const citySet = new Set(BASE_GROUPS.cities.options);
-    records.forEach((item) => {
-      if (!isAdmin && item.status !== 'active') return;
-      item.cities.forEach((c) => {
-        if (c) citySet.add(c);
-      });
-    });
-    return {
-      ...BASE_GROUPS,
-      cities: { title: BASE_GROUPS.cities.title, options: [...citySet] }
-    };
+  function itemMatchesGroupValue(item, key, val) {
+    if (key === 'cities' && val === '其他') {
+      return item.cities.some((c) => c === '其他' || !PRESET_CITIES.includes(c));
+    }
+    return item[key].includes(val);
   }
 
-  function matches(item) {
+  function baseScopedRecords() {
+    return records.filter((item) => {
+      if (!isAdmin && item.status !== 'active') return false;
+      if (isAdmin && adminStatusFilter !== 'all' && item.status !== adminStatusFilter) return false;
+      return true;
+    });
+  }
+
+  function matches(item, { ignoreGroup = '', ignoreStatus = false, filterSource = filters } = {}) {
     if (!isAdmin && item.status !== 'active') return false;
-    if (isAdmin && adminStatusFilter !== 'all' && item.status !== adminStatusFilter) return false;
+    if (!ignoreStatus && isAdmin && adminStatusFilter !== 'all' && item.status !== adminStatusFilter) return false;
+    if (bookmarkOnly && !bookmarks.has(item.id)) return false;
 
     if (query) {
       const haystack = [
         item.company,
-        item.companyType,
         item.recruitment.join(' '),
         item.role,
         item.roleCategory,
         item.cities.join(' '),
         item.description,
-        item.code
+        item.code,
+        item.applyUrl
       ].join(' ').toLowerCase();
       if (!haystack.includes(query.toLowerCase())) return false;
     }
 
-    return Object.entries(filters).every(
-      ([key, selected]) => !selected.length || selected.some((val) => item[key].includes(val))
+    return Object.entries(filterSource).every(
+      ([key, selected]) => key === ignoreGroup || !selected.length || selected.some((val) => itemMatchesGroupValue(item, key, val))
     );
   }
 
-  function visibleRecords() {
-    return records.filter(matches);
+  function sortRecords(list) {
+    return [...list].sort((a, b) => {
+      if (sortBy === 'updated') {
+        const diff = parseTimeMs(b.updatedAt || b.createdAt) - parseTimeMs(a.updatedAt || a.createdAt);
+        if (diff !== 0) return diff;
+      }
+      return parseTimeMs(b.createdAt) - parseTimeMs(a.createdAt);
+    });
+  }
+
+  function visibleRecords(filterSource = filters) {
+    return sortRecords(records.filter((item) => matches(item, { filterSource })));
   }
 
   function activeFilterCount() {
     return Object.values(filters).reduce((sum, list) => sum + list.length, 0);
+  }
+
+  function activeBookmarkCount() {
+    let count = 0;
+    baseScopedRecords().forEach((r) => {
+      if (bookmarks.has(r.id)) count += 1;
+    });
+    return count;
+  }
+
+  function toggleBookmark(id) {
+    if (!id) return;
+    const saved = bookmarks.has(id);
+    if (saved) {
+      bookmarks.delete(id);
+    } else {
+      bookmarks.add(id);
+    }
+    writeBookmarks();
+    render();
+    if (currentDetailId === id) {
+      const item = records.find((r) => r.id === id);
+      if (item) renderDetailTopActions(item);
+    }
+    showToast(saved ? '已移出收藏夹' : '已加入本机收藏夹');
+  }
+
+  function closeFilterDropdowns() {
+    if (!openDropdownKey) return;
+    openDropdownKey = '';
+    if (unlocked) renderFilterBar(activeBookmarkCount());
+  }
+
+  function renderFilterBar(activeSaved) {
+    const el = $('filterBar');
+    if (!el) return;
+    const prevScrollTop = el.querySelector('.filter-dropdown.is-open .filter-menu')?.scrollTop || 0;
+    const parts = [];
+
+    Object.entries(BASE_GROUPS).forEach(([key, group]) => {
+      const selectedList = filters[key] || [];
+      const isOpen = openDropdownKey === key;
+      const isActive = selectedList.length > 0;
+      const label = !selectedList.length
+        ? group.title
+        : (selectedList.length === 1
+          ? `${group.title}：${selectedList[0]}`
+          : `${group.title}：${selectedList[0]} +${selectedList.length - 1}`);
+
+      let menuHtml = '';
+      if (isOpen) {
+        const groupPool = records.filter((item) => matches(item, { ignoreGroup: key }));
+        const allChecked = selectedList.length === 0;
+        const optionsHtml = group.options.map((value) => {
+          const checked = selectedList.includes(value);
+          const optionCount = groupPool.filter((item) => itemMatchesGroupValue(item, key, value)).length;
+          const zeroClass = optionCount === 0 ? ' is-zero' : '';
+          return `<button class="dropdown-option${zeroClass}" type="button" role="menuitemcheckbox" aria-checked="${checked}" data-dd-group="${esc(key)}" data-dd-val="${esc(value)}">
+            <span class="dropdown-option-main"><span class="dropdown-check">${checkSvg()}</span><span>${esc(value)}</span></span>
+            <span class="option-count">${optionCount}</span>
+          </button>`;
+        }).join('');
+
+        menuHtml = `<div class="filter-menu" role="menu" aria-label="${esc(group.title)}筛选">
+          <button class="dropdown-option" type="button" role="menuitemcheckbox" aria-checked="${allChecked}" data-dd-group="${esc(key)}" data-dd-val="">
+            <span class="dropdown-option-main"><span class="dropdown-check">${checkSvg()}</span><span>全部</span></span>
+            <span class="option-count">${groupPool.length}</span>
+          </button>
+          <div class="filter-menu-divider" role="separator"></div>
+          ${optionsHtml}
+        </div>`;
+      }
+
+      parts.push(`<div class="filter-dropdown${isOpen ? ' is-open' : ''}">
+        <button class="filter-select-btn${isActive ? ' is-active' : ''}" type="button" data-dd-trigger="${esc(key)}" aria-haspopup="menu" aria-expanded="${isOpen}">
+          <span>${esc(label)}</span>${chevronSvg()}
+        </button>
+        ${menuHtml}
+      </div>`);
+    });
+
+    if (isAdmin) {
+      const isOpen = openDropdownKey === 'status';
+      const statusLabels = { all: '全部', active: '上架中', archived: '已下架' };
+      const label = adminStatusFilter === 'all'
+        ? '上架状态'
+        : `上架状态：${statusLabels[adminStatusFilter] || '全部'}`;
+      let menuHtml = '';
+      if (isOpen) {
+        const statusPool = records.filter((item) => matches(item, { ignoreStatus: true }));
+        const statusOpts = [
+          { value: 'all', text: '全部', count: statusPool.length },
+          { value: 'active', text: '上架中', count: statusPool.filter((r) => r.status === 'active').length },
+          { value: 'archived', text: '已下架', count: statusPool.filter((r) => r.status === 'archived').length }
+        ];
+        menuHtml = `<div class="filter-menu" role="menu" aria-label="上架状态筛选">
+          ${statusOpts.map((opt) => {
+            const checked = adminStatusFilter === opt.value;
+            const zeroClass = opt.value !== 'all' && opt.count === 0 ? ' is-zero' : '';
+            return `<button class="dropdown-option is-radio${zeroClass}" type="button" role="menuitemradio" aria-checked="${checked}" data-dd-status="${esc(opt.value)}">
+              <span class="dropdown-option-main"><span class="dropdown-check">${checkSvg()}</span><span>${esc(opt.text)}</span></span>
+              <span class="option-count">${opt.count}</span>
+            </button>`;
+          }).join('')}
+        </div>`;
+      }
+      parts.push(`<div class="filter-dropdown${isOpen ? ' is-open' : ''}">
+        <button class="filter-select-btn${adminStatusFilter !== 'all' ? ' is-active' : ''}" type="button" data-dd-trigger="status" aria-haspopup="menu" aria-expanded="${isOpen}">
+          <span>${esc(label)}</span>${chevronSvg()}
+        </button>
+        ${menuHtml}
+      </div>`);
+    }
+
+    const sortOpen = openDropdownKey === 'sort';
+    const sortLabel = sortBy === 'updated' ? '排序方式：最近更新' : '排序方式：最新发布';
+    const sortMenu = sortOpen
+      ? `<div class="filter-menu" role="menu" aria-label="排序方式">
+          <button class="dropdown-option is-radio" type="button" role="menuitemradio" aria-checked="${sortBy === 'newest'}" data-dd-sort="newest">
+            <span class="dropdown-option-main"><span class="dropdown-check">${checkSvg()}</span><span>按最新发布</span></span>
+          </button>
+          <button class="dropdown-option is-radio" type="button" role="menuitemradio" aria-checked="${sortBy === 'updated'}" data-dd-sort="updated">
+            <span class="dropdown-option-main"><span class="dropdown-check">${checkSvg()}</span><span>按最近更新</span></span>
+          </button>
+        </div>`
+      : '';
+
+    parts.push(`<div class="filter-dropdown${sortOpen ? ' is-open' : ''}">
+      <button class="filter-select-btn${sortBy === 'updated' ? ' is-active' : ''}" type="button" data-dd-trigger="sort" aria-haspopup="menu" aria-expanded="${sortOpen}">
+        <span>${esc(sortLabel)}</span>${chevronSvg()}
+      </button>
+      ${sortMenu}
+    </div>`);
+
+    parts.push(`<button class="filter-select-btn" type="button" data-toggle-bookmark="1" aria-pressed="${bookmarkOnly}">
+      ${bookmarkSvg()}<span>收藏</span>${activeSaved ? `<span class="filter-count">${activeSaved}</span>` : ''}
+    </button>`);
+
+    el.innerHTML = parts.join('');
+
+    const openMenu = el.querySelector('.filter-dropdown.is-open .filter-menu');
+    if (openMenu) {
+      if (prevScrollTop) openMenu.scrollTop = prevScrollTop;
+      const rect = openMenu.getBoundingClientRect();
+      if (rect.right > window.innerWidth - 12) {
+        openMenu.classList.add('align-right');
+      }
+    }
+  }
+
+  function renderActiveFilters() {
+    const el = $('activeFilters');
+    if (!el) return;
+    const chips = [];
+    const closeIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg>';
+
+    if (bookmarkOnly) {
+      chips.push(`<button class="active-chip" type="button" data-clear-bookmark="1" aria-label="取消仅看收藏">仅看收藏${closeIcon}</button>`);
+    }
+    if (isAdmin && adminStatusFilter !== 'all') {
+      const statusText = adminStatusFilter === 'active' ? '上架中' : '已下架';
+      chips.push(`<button class="active-chip" type="button" data-clear-status="1" aria-label="取消上架状态筛选">状态：${statusText}${closeIcon}</button>`);
+    }
+    if (query) {
+      chips.push(`<button class="active-chip" type="button" data-clear-query="1" aria-label="清除搜索关键词">搜索：${esc(query)}${closeIcon}</button>`);
+    }
+    Object.entries(filters).forEach(([groupKey, list]) => {
+      list.forEach((val) => {
+        chips.push(`<button class="active-chip" type="button" data-remove-group="${esc(groupKey)}" data-remove-val="${esc(val)}" aria-label="移除筛选 ${esc(val)}">${esc(val)}${closeIcon}</button>`);
+      });
+    });
+
+    if (!chips.length) {
+      el.hidden = true;
+      el.innerHTML = '';
+      return;
+    }
+    el.hidden = false;
+    el.innerHTML = `<span class="active-filters-label">已选：</span>${chips.join('')}`;
   }
 
   function coverMarkup(item, { list = false } = {}) {
@@ -1105,13 +1490,30 @@
     const safeCover = safeImageSrc(list ? (item.coverThumb || item.cover) : (item.cover || item.coverThumb));
     const visual = safeCover
       ? `<img src="${esc(safeCover)}" alt="${esc(item.company)}内推封面"${list ? ' loading="lazy"' : ''}>`
-      : `<span class="cover-initial">${esc(item.company.slice(0, 1) || 'G')}</span><span class="cover-word">GAMEBRIDGE · 内推机会</span>`;
+      : `<span class="cover-company">${esc(item.company || 'GameBridge')}</span><span class="cover-word">GAMEBRIDGE · 内推机会</span>`;
 
-    const leftTag = item.status === 'archived'
-      ? '<span class="corner-tag archived-pill">已下架</span>'
-      : `<span class="corner-tag">${esc(item.recruitment.join(' / '))}</span>`;
+    return `<div class="cover ${themeClass}">${visual}</div>`;
+  }
 
-    return `<div class="cover ${themeClass}">${visual}<div class="corner-tags">${leftTag}<span class="corner-tag">${esc(item.cities.join(' · '))}</span></div></div>`;
+  function cardCodeRowMarkup(item) {
+    const codeRow = `<div class="code-row">
+      <span class="code-label">内推码</span>
+      <span class="code">${esc(item.code)}</span>
+      <button class="copy-btn" type="button" data-copy="${esc(item.code)}" data-copy-toast="内推码已复制">复制</button>
+    </div>`;
+
+    const urlRow = item.applyUrl
+      ? `<div class="code-row">
+          <span class="code-label">投递链接</span>
+          <span class="code is-url" title="${esc(item.applyUrl)}">${esc(formatShortUrl(item.applyUrl))}</span>
+          <div class="code-actions">
+            <a class="copy-btn" href="${esc(item.applyUrl)}" target="_blank" rel="noopener noreferrer" aria-label="打开${esc(item.company)}投递链接">直达${externalLinkSvg()}</a>
+            <button class="copy-btn ghost" type="button" data-copy="${esc(item.applyUrl)}" data-copy-toast="投递链接已复制">复制</button>
+          </div>
+        </div>`
+      : '';
+
+    return `<div class="code-stack">${codeRow}${urlRow}</div>`;
   }
 
   function render() {
@@ -1119,20 +1521,39 @@
 
     const list = visibleRecords();
     const count = activeFilterCount();
-    $('filterCount').hidden = !count;
-    $('filterCount').textContent = String(count);
-    $('resetAll').hidden = !count && !query;
+    const hasAnyFilter = Boolean(count || query || bookmarkOnly || (isAdmin && adminStatusFilter !== 'all'));
+    $('resetAll').hidden = !hasAnyFilter;
+
+    const activeSaved = activeBookmarkCount();
+    renderFilterBar(activeSaved);
+    renderActiveFilters();
 
     if (isAdmin) {
       const activeTotal = records.filter((r) => r.status === 'active').length;
       const archivedTotal = records.filter((r) => r.status === 'archived').length;
       $('resultCount').innerHTML = `当前显示 <strong>${list.length}</strong> 条（上架中 ${activeTotal} · 已下架 ${archivedTotal}）`;
+    } else if (bookmarkOnly) {
+      $('resultCount').innerHTML = `本机收藏中共匹配 <strong>${list.length}</strong> 条内推`;
     } else {
-      $('resultCount').innerHTML = `共找到 <strong>${list.length}</strong> 条有效内推`;
+      $('resultCount').innerHTML = `共找到 <strong>${list.length}</strong> 条内推`;
     }
 
     if (!list.length) {
-      const hasAnyRecords = isAdmin ? records.length > 0 : records.some((r) => r.status === 'active');
+      const hasAnyRecords = baseScopedRecords().length > 0;
+      if (bookmarkOnly && hasAnyRecords) {
+        const hasSavedInScope = activeSaved > 0;
+        const emptyTitle = hasSavedInScope ? '当前筛选下没有匹配的收藏' : '还没有收藏任何内推';
+        const emptyDesc = hasSavedInScope
+          ? '试试清除部分筛选条件，或切回全部机会列表。'
+          : '浏览卡片或详情时点击右上角书签图标，即可把心仪岗位暂存在本机。';
+        $('cards').innerHTML = `<div class="empty">
+          ${bookmarkSvg()}
+          <h2>${emptyTitle}</h2>
+          <p>${emptyDesc}</p>
+          <button class="btn" type="button" id="emptyExitBookmark">查看全部机会</button>
+        </div>`;
+        return;
+      }
       $('cards').innerHTML = hasAnyRecords
         ? `<div class="empty">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.7"/><path d="m15.5 15.5 4.3 4.3M8 10.5h5"/></svg>
@@ -1152,6 +1573,10 @@
     $('cards').innerHTML = list.map((item) => {
       const archivedClass = item.status === 'archived' ? ' is-archived' : '';
       const toggleLabel = item.status === 'archived' ? '重新上架' : '下架';
+      const statusTag = item.status === 'archived'
+        ? '<span class="meta-tag warn">已下架</span>'
+        : '<span class="meta-tag status-active">上架中</span>';
+      const saved = bookmarks.has(item.id);
       const adminBar = isAdmin
         ? `<div class="card-admin-bar">
             <button class="btn small" type="button" data-admin-edit="${esc(item.id)}">编辑</button>
@@ -1163,46 +1588,34 @@
       return `<article class="opportunity${archivedClass}">
         <button class="cover-button" type="button" data-detail="${esc(item.id)}" aria-label="查看${esc(item.company)}${esc(item.role)}详情">${coverMarkup(item, { list: true })}</button>
         <div class="card-body">
-          <div class="company-line"><span>${esc(item.company)}</span><span>${esc(item.companyType)}</span></div>
-          <button class="card-title" type="button" data-detail="${esc(item.id)}">${esc(item.role)}</button>
+          <div class="card-head">
+            <h3 class="card-title">${esc(item.role)}</h3>
+            <button class="bookmark-icon-btn" type="button" data-bookmark="${esc(item.id)}" aria-pressed="${saved}" aria-label="${saved ? '取消收藏' : '收藏'}${esc(item.company)}${esc(item.role)}">${bookmarkSvg()}</button>
+          </div>
           <div class="card-meta">
-            ${item.status === 'archived' ? '<span class="meta-tag warn">已下架</span>' : ''}
+            ${statusTag}
             <span class="meta-tag">${esc(item.roleCategory)}</span>
             ${item.recruitment.map((val) => `<span class="meta-tag">${esc(val)}</span>`).join('')}
           </div>
-          <div class="code-row">
-            <span class="code-label">内推码</span>
-            <span class="code">${esc(item.code)}</span>
-            <button class="copy-btn" type="button" data-copy="${esc(item.code)}">复制</button>
-          </div>
+          ${item.description ? `<p class="card-desc">${esc(item.description)}</p>` : ''}
+          ${cardCodeRowMarkup(item)}
           ${adminBar}
         </div>
       </article>`;
     }).join('');
   }
 
-  function renderFilters() {
-    const groups = dynamicGroups();
-    $('filterGroups').innerHTML = Object.entries(groups).map(([key, group]) => `
-      <section class="filter-group">
-        <div class="filter-group-head"><h3>${esc(group.title)}</h3><span>多选 · 并集</span></div>
-        <div class="filter-options">
-          <button class="filter-option all" type="button" data-group="${esc(key)}" data-value="" aria-pressed="${!filters[key].length}">
-            ${!filters[key].length ? '<svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>' : ''}全部
-          </button>
-          ${group.options.map((value) => {
-            const selected = filters[key].includes(value);
-            return `<button class="filter-option" type="button" data-group="${esc(key)}" data-value="${esc(value)}" aria-pressed="${selected}">
-              ${selected ? '<svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg>' : ''}${esc(value)}
-            </button>`;
-          }).join('')}
-        </div>
-      </section>
-    `).join('');
-    $('applyFilters').textContent = `查看 ${visibleRecords().length} 条结果`;
-  }
+  function renderDetailTopActions(item) {
+    const saved = bookmarks.has(item.id);
+    $('detailMemberActions').innerHTML = `
+      <button class="btn small" type="button" data-bookmark="${esc(item.id)}" aria-pressed="${saved}">
+        ${bookmarkSvg()}${saved ? '已收藏' : '收藏'}
+      </button>
+      <button class="btn small" type="button" data-share-id="${esc(item.id)}">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span data-copy-label>分享链接</span>
+      </button>
+    `;
 
-  function renderDetailContent(item, { loading = false } = {}) {
     const detailAdmin = $('detailAdminActions');
     if (isAdmin) {
       const toggleLabel = item.status === 'archived' ? '重新上架' : '下架';
@@ -1216,12 +1629,29 @@
       detailAdmin.hidden = true;
       detailAdmin.innerHTML = '';
     }
+  }
 
-    const statusText = item.status === 'archived' ? '已下架（仅管理员可见）' : '社团管理团队维护';
-    const contactReady = typeof item.contact === 'string';
-    const contactText = contactReady
-      ? (detailContactRevealed ? item.contact : maskContact(item.contact))
-      : (loading ? '正在安全加载联系方式…' : '联系方式暂不可用');
+  function renderDetailContent(item, { loading = false } = {}) {
+    renderDetailTopActions(item);
+
+    const statusText = item.status === 'archived' ? '已下架' : '上架中';
+    const contactReady = typeof item.contact === 'string' && item.contact.length > 0;
+    const contactMarkup = contactReady
+      ? `<div class="info-value-row">
+          <strong>${esc(item.contact)}</strong>
+          <button class="copy-btn" type="button" data-copy="${esc(item.contact)}" data-copy-toast="联系方式已复制">复制</button>
+        </div>`
+      : `<strong>${loading ? '加载中…' : '暂不可用'}</strong>`;
+    const applyUrlMarkup = item.applyUrl
+      ? `<div class="info-value-row">
+          <strong class="code is-url" title="${esc(item.applyUrl)}">${esc(formatShortUrl(item.applyUrl))}</strong>
+          <a class="copy-btn" href="${esc(item.applyUrl)}" target="_blank" rel="noopener noreferrer">直达${externalLinkSvg()}</a>
+          <button class="copy-btn ghost" type="button" data-copy="${esc(item.applyUrl)}" data-copy-toast="投递链接已复制">复制</button>
+        </div>`
+      : '<strong>无</strong>';
+    const createdMs = parseTimeMs(item.createdAt);
+    const updatedMs = parseTimeMs(item.updatedAt);
+    const showUpdated = updatedMs && createdMs && Math.abs(updatedMs - createdMs) > 60 * 1000;
 
     $('detailContent').innerHTML = `
       <div class="detail-layout">
@@ -1233,48 +1663,38 @@
           </span>
         </div>
         <article class="detail-content">
-          <p class="detail-company">${esc(item.company)} · ${esc(item.companyType)}</p>
-          <h1>${esc(item.role)}</h1>
+          <h1>${esc(item.company)}</h1>
           <div class="info-grid">
-            <div class="info-item"><span>招聘岗位</span><strong>${esc(item.roleCategory)}</strong></div>
+            <div class="info-item"><span>具体岗位</span><strong>${esc(item.role)}</strong></div>
+            <div class="info-item"><span>岗位类别</span><strong>${esc(item.roleCategory)}</strong></div>
             <div class="info-item"><span>招聘类型</span><strong>${esc(item.recruitment.join(' / '))}</strong></div>
             <div class="info-item"><span>Base</span><strong>${esc(item.cities.join('、'))}</strong></div>
-            <div class="info-item"><span>状态来源</span><strong>${esc(statusText)}</strong></div>
-          </div>
-          <div class="detail-actions">
-            <div class="copy-field">
-              <label>内推码 / 投递链接</label>
-              <div class="copy-field-row">
-                <span class="copy-field-value code">${esc(item.code)}</span>
-                <button class="copy-btn" type="button" data-copy="${esc(item.code)}">复制</button>
+            <div class="info-item">
+              <span>内推码</span>
+              <div class="info-value-row">
+                <strong class="code">${esc(item.code)}</strong>
+                <button class="copy-btn" type="button" data-copy="${esc(item.code)}" data-copy-toast="内推码已复制">复制</button>
               </div>
             </div>
-            <div class="copy-field">
-              <label>联系方式（默认脱敏防窥屏）</label>
-              <div class="copy-field-row">
-                <span class="copy-field-value" id="detailContactText">${esc(contactText)}</span>
-                <div class="copy-field-btns">
-                  <button class="copy-btn ghost" type="button" id="toggleContactBtn"${contactReady ? '' : ' disabled'}>${detailContactRevealed ? '隐藏' : '显示'}</button>
-                  <button class="copy-btn" type="button" data-copy="${esc(item.contact || '')}"${contactReady ? '' : ' disabled'}>复制</button>
-                </div>
-              </div>
+            <div class="info-item"><span>上架状态</span><strong>${esc(statusText)}</strong></div>
+            <div class="info-item">
+              <span>联系方式</span>
+              ${contactMarkup}
+            </div>
+            <div class="info-item">
+              <span>投递链接</span>
+              ${applyUrlMarkup}
+            </div>
+            <div class="info-item"><span>发布时间</span><strong class="card-date">${esc(formatFullDate(item.createdAt))}</strong></div>
+            ${showUpdated ? `<div class="info-item"><span>最近更新</span><strong class="card-date">${esc(formatFullDate(item.updatedAt))}</strong></div>` : ''}
+            <div class="info-item full">
+              <span>具体描述</span>
+              <strong class="info-desc">${esc(item.description || '无')}</strong>
             </div>
           </div>
-          <section class="detail-section">
-            <h2>具体描述</h2>
-            <p>${esc(item.description)}</p>
-          </section>
         </article>
       </div>
     `;
-
-    if (contactReady) {
-      $('toggleContactBtn').addEventListener('click', () => {
-        detailContactRevealed = !detailContactRevealed;
-        $('detailContactText').textContent = detailContactRevealed ? item.contact : maskContact(item.contact);
-        $('toggleContactBtn').textContent = detailContactRevealed ? '隐藏' : '显示';
-      });
-    }
 
     $('openPoster').addEventListener('click', () => {
       if (item.cover) {
@@ -1287,18 +1707,31 @@
     });
   }
 
-  function openDetail(id) {
+  function openDetail(id, { pushHistory = true } = {}) {
     const item = records.find((record) => record.id === id);
-    if (!item) return;
+    if (!item || (!isAdmin && item.status !== 'active')) return;
+    const fromHome = !$('homeView').hidden;
+    if (fromHome) {
+      savedListScrollY = window.scrollY;
+    }
+    const targetHash = `#item-${encodeURIComponent(item.id)}`;
+    if (pushHistory && window.location.hash !== targetHash) {
+      if (fromHome) {
+        history.pushState({ gbView: 'detail', id: item.id }, '', targetHash);
+      } else {
+        const keepMarker = history.state?.gbView === 'detail';
+        history.replaceState(keepMarker ? { gbView: 'detail', id: item.id } : null, '', targetHash);
+      }
+    }
+
     const seq = ++detailLoadSeq;
+    openDropdownKey = '';
     currentDetailId = item.id;
-    detailContactRevealed = false;
-    $('homeView').hidden = true;
-    $('detailView').hidden = false;
+    showActiveView('detail');
 
     const needsLoad = item.contact === null || (item.hasCover && !item.cover);
     renderDetailContent(item, { loading: needsLoad });
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    scrollToY(0, false);
 
     if (needsLoad) {
       loadFullOpportunity(id).then((full) => {
@@ -1313,25 +1746,51 @@
     }
   }
 
-  function goHome() {
-    detailLoadSeq += 1;
-    currentDetailId = '';
+  function goHome({ fromPopState = false, scrollToTop = false } = {}) {
     if (!unlocked) {
+      backNavInFlight = false;
+      clearItemRouteHash();
       showGateView();
       return;
     }
+    if (scrollToTop) {
+      savedListScrollY = 0;
+    }
+    if (!fromPopState && !$('detailView').hidden && window.location.hash.startsWith('#item-')) {
+      if (history.state?.gbView === 'detail') {
+        if (backNavInFlight) return;
+        backNavInFlight = true;
+        history.back();
+        setTimeout(() => {
+          if (backNavInFlight) {
+            backNavInFlight = false;
+            clearItemRouteHash();
+            goHome({ fromPopState: true, scrollToTop });
+          }
+        }, 450);
+        return;
+      }
+      clearItemRouteHash();
+    }
+    backNavInFlight = false;
+    detailLoadSeq += 1;
+    currentDetailId = '';
+    const targetY = scrollToTop ? 0 : savedListScrollY;
     showHomeView();
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    scrollToY(targetY, scrollToTop);
   }
 
   function resetSearchFilters() {
+    clearTimeout(searchTimer);
     query = '';
+    bookmarkOnly = false;
+    adminStatusFilter = 'all';
+    openDropdownKey = '';
     $('searchInput').value = '';
     Object.keys(filters).forEach((key) => {
       filters[key] = [];
     });
     render();
-    renderFilters();
   }
 
   /* -------------------- Admin CRUD Operations -------------------- */
@@ -1383,12 +1842,12 @@
     $('editorTitle').textContent = '编辑内推';
     $('editorSubmitBtn').textContent = '保存修改';
     $('company').value = item.company;
-    $('companyType').value = item.companyType;
     $('roleCategory').value = item.roleCategory;
     $('role').value = item.role;
     $('cities').value = item.cities.join('、');
     $('statusSelect').value = item.status;
     $('code').value = item.code;
+    $('applyUrl').value = item.applyUrl || '';
     $('contact').value = item.contact || '';
     $('description').value = item.description;
 
@@ -1430,7 +1889,7 @@
     const formData = new FormData(event.target);
     const recruitment = formData.getAll('recruitment').map(String);
     if (!recruitment.length) {
-      errEl.textContent = '请至少勾选一种招聘类型（实习 / 校招 / 社招）';
+      errEl.textContent = '请至少勾选一种招聘类型（实习 / 校招 / 社招 / 其他）';
       errWrap.hidden = false;
       return;
     }
@@ -1442,6 +1901,14 @@
     const cities = [...new Set(rawCities)].slice(0, 20);
     if (!cities.length) {
       errEl.textContent = '请至少填写一个工作城市';
+      errWrap.hidden = false;
+      return;
+    }
+
+    const rawApplyUrl = String(formData.get('applyUrl') || '').trim();
+    const normalizedApplyUrl = normalizeApplyUrl(rawApplyUrl);
+    if (normalizedApplyUrl === null) {
+      errEl.textContent = '投递链接格式不正确，请填写有效的 http(s) 网址（不填请留空）';
       errWrap.hidden = false;
       return;
     }
@@ -1463,12 +1930,12 @@
 
       const payload = {
         company: String(formData.get('company') || '').trim(),
-        company_type: String(formData.get('companyType') || '').trim(),
         role_category: String(formData.get('roleCategory') || '').trim(),
         role: String(formData.get('role') || '').trim(),
         recruitment,
         cities,
         code: String(formData.get('code') || '').trim(),
+        apply_url: normalizedApplyUrl,
         contact: String(formData.get('contact') || '').trim(),
         description: String(formData.get('description') || '').trim(),
         cover: cover || '',
@@ -1490,11 +1957,10 @@
       }
       closeOverlay('editorOverlay');
       render();
-      renderFilters();
       if (editingId && currentDetailId === editingId) {
-        openDetail(editingId);
+        openDetail(editingId, { pushHistory: false });
       } else if (!editingId && currentDetailId) {
-        goHome();
+        goHome({ scrollToTop: true });
       }
       showToast(editingId ? '内推信息已更新' : '新内推已发布');
     } catch (err) {
@@ -1528,7 +1994,7 @@
       detailCache.set(id, updated);
       records = records.map((r) => (r.id === id ? updated : r));
       render();
-      if (currentDetailId === id) openDetail(id);
+      if (currentDetailId === id) openDetail(id, { pushHistory: false });
       showToast(nextStatus === 'active' ? '已重新上架' : '已下架隐藏');
     } catch (err) {
       showToast(err.message || '状态更新失败');
@@ -1559,9 +2025,11 @@
         detailCache.delete(id);
         records = records.filter((r) => r.id !== id);
         closeOverlay('confirmOverlay');
-        if (currentDetailId === id) showHomeView();
+        const wasViewingDeleted = currentDetailId === id;
         render();
-        renderFilters();
+        if (wasViewingDeleted) {
+          goHome();
+        }
         showToast('已删除该条内推');
       } catch (err) {
         showToast(err.message || '删除失败');
@@ -1698,7 +2166,7 @@
   function bindEvents() {
     $('brandHome').addEventListener('click', (event) => {
       event.preventDefault();
-      goHome();
+      goHome({ scrollToTop: !$('homeView').hidden });
     });
 
     // Visitor Gate
@@ -1714,7 +2182,8 @@
       try {
         const ok = await unlockPortal({
           accessCode: code,
-          remember: $('gateRemember').checked,
+          remember: true,
+          resetExpiry: true,
           silent: false,
           useAdminAuth: false
         });
@@ -1731,18 +2200,6 @@
       }
     });
 
-    // Visitor lock button
-    $('visitorLockBtn').addEventListener('click', () => {
-      clearSavedVisitorToken();
-      detailCache.clear();
-      detailLoadSeq += 1;
-      records = [];
-      unlocked = false;
-      syncChromeState();
-      showGateView();
-      showToast('已清除本机验证状态');
-    });
-
     // Open Admin Login
     const openLogin = () => {
       if (isAdmin) {
@@ -1755,7 +2212,6 @@
       openOverlay('loginOverlay');
     };
     $('gateAdminLoginBtn').addEventListener('click', openLogin);
-    $('footerAdminBtn').addEventListener('click', openLogin);
 
     // Submit Admin Login
     $('loginForm').addEventListener('submit', async (event) => {
@@ -1765,7 +2221,6 @@
 
       const email = String($('loginEmail').value || '').trim();
       const password = String($('loginPassword').value || '');
-      const persist = Boolean($('loginPersist').checked);
       // 立即清空密码框 DOM 值，缩短明文密码在页面内存中的驻留窗口
       $('loginPassword').value = '';
 
@@ -1774,13 +2229,14 @@
       btn.textContent = '登录中…';
 
       try {
-        await adminSignIn(email, password, persist);
+        await adminSignIn(email, password, true);
         const ok = await unlockPortal({ useAdminAuth: true, silent: true });
         if (!ok || !isAdmin) {
           await adminSignOut(true);
           throw new ApiError('该账号不在管理员白名单（admin_users）中');
         }
         closeOverlay('loginOverlay');
+        clearRouteHash('#admin');
         showToast('已进入管理员模式');
       } catch (err) {
         errEl.textContent = err.message || '登录失败';
@@ -1791,20 +2247,14 @@
       }
     });
 
-    // Admin topbar buttons
+    // Admin topbar & visitor logout buttons
+    $('visitorLogoutBtn').addEventListener('click', () => {
+      exitVisitorPortal();
+      showToast('已退出');
+    });
     $('openCreate').addEventListener('click', openCreateModal);
     $('openSettings').addEventListener('click', openSettingsModal);
     $('adminLogoutBtn').addEventListener('click', () => adminSignOut(false));
-
-    // Admin status tabs
-    $('adminStatusTabs').addEventListener('click', (event) => {
-      const tab = event.target.closest('[data-status-tab]');
-      if (!tab) return;
-      adminStatusFilter = tab.dataset.statusTab;
-      syncChromeState();
-      render();
-      renderFilters();
-    });
 
     // Community QR lightbox
     $('communityQrBtn').addEventListener('click', () => {
@@ -1818,50 +2268,93 @@
       }
     });
 
-    // Search & Filter
+    // Search & Dropdown Filter Bar
     $('searchInput').addEventListener('input', (event) => {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => {
         query = event.target.value.trim();
         render();
-        if (!$('filterOverlay').hidden) renderFilters();
       }, 120);
     });
 
-    $('openFilters').addEventListener('click', () => {
-      renderFilters();
-      openOverlay('filterOverlay');
-    });
-
-    $('filterGroups').addEventListener('click', (event) => {
-      const button = event.target.closest('[data-group]');
-      if (!button) return;
-      const key = button.dataset.group;
-      const value = button.dataset.value;
-      if (!value) {
-        filters[key] = [];
-      } else {
-        filters[key] = filters[key].includes(value)
-          ? filters[key].filter((item) => item !== value)
-          : [...filters[key], value];
+    $('filterBar').addEventListener('click', (event) => {
+      const trigger = event.target.closest('[data-dd-trigger]');
+      if (trigger) {
+        const key = trigger.dataset.ddTrigger;
+        openDropdownKey = openDropdownKey === key ? '' : key;
+        renderFilterBar(activeBookmarkCount());
+        return;
       }
-      renderFilters();
-    });
 
-    $('applyFilters').addEventListener('click', () => {
-      render();
-      closeOverlay('filterOverlay');
-    });
+      const groupOpt = event.target.closest('[data-dd-group]');
+      if (groupOpt) {
+        const key = groupOpt.dataset.ddGroup;
+        const val = groupOpt.dataset.ddVal;
+        if (!filters[key]) return;
+        if (!val) {
+          filters[key] = [];
+          openDropdownKey = '';
+        } else {
+          filters[key] = filters[key].includes(val)
+            ? filters[key].filter((item) => item !== val)
+            : [...filters[key], val];
+          openDropdownKey = key;
+        }
+        render();
+        return;
+      }
 
-    $('clearFilters').addEventListener('click', () => {
-      Object.keys(filters).forEach((key) => {
-        filters[key] = [];
-      });
-      renderFilters();
+      const statusOpt = event.target.closest('[data-dd-status]');
+      if (statusOpt) {
+        adminStatusFilter = statusOpt.dataset.ddStatus || 'all';
+        openDropdownKey = '';
+        render();
+        return;
+      }
+
+      const sortOpt = event.target.closest('[data-dd-sort]');
+      if (sortOpt) {
+        sortBy = sortOpt.dataset.ddSort === 'updated' ? 'updated' : 'newest';
+        openDropdownKey = '';
+        render();
+        return;
+      }
+
+      if (event.target.closest('[data-toggle-bookmark]')) {
+        bookmarkOnly = !bookmarkOnly;
+        openDropdownKey = '';
+        render();
+      }
     });
 
     $('resetAll').addEventListener('click', resetSearchFilters);
-    $('detailBack').addEventListener('click', goHome);
+    $('detailBack').addEventListener('click', () => goHome());
+
+    $('activeFilters').addEventListener('click', (event) => {
+      if (event.target.closest('[data-clear-bookmark]')) {
+        bookmarkOnly = false;
+        render();
+        return;
+      }
+      if (event.target.closest('[data-clear-status]')) {
+        adminStatusFilter = 'all';
+        render();
+        return;
+      }
+      if (event.target.closest('[data-clear-query]')) {
+        query = '';
+        $('searchInput').value = '';
+        render();
+        return;
+      }
+      const chip = event.target.closest('[data-remove-group]');
+      if (!chip) return;
+      const group = chip.dataset.removeGroup;
+      const val = chip.dataset.removeVal;
+      if (!filters[group]) return;
+      filters[group] = filters[group].filter((v) => v !== val);
+      render();
+    });
 
     // Editor & Settings Forms
     $('editorForm').addEventListener('submit', handleEditorSubmit);
@@ -1909,12 +2402,35 @@
 
     // Global delegated clicks
     document.addEventListener('click', (event) => {
+      if (openDropdownKey) {
+        const insideDropdown = event.composedPath().some(
+          (node) => node instanceof Element && node.classList.contains('filter-dropdown')
+        );
+        if (!insideDropdown) closeFilterDropdowns();
+      }
       if (event.target.closest('#emptyReset')) {
         resetSearchFilters();
         return;
       }
+      if (event.target.closest('#emptyExitBookmark')) {
+        bookmarkOnly = false;
+        render();
+        return;
+      }
       if (event.target.closest('#emptyCreateBtn')) {
         openCreateModal();
+        return;
+      }
+      const bookmarkBtn = event.target.closest('[data-bookmark]');
+      if (bookmarkBtn) {
+        toggleBookmark(bookmarkBtn.dataset.bookmark);
+        return;
+      }
+      const shareBtn = event.target.closest('[data-share-id]');
+      if (shareBtn) {
+        const shareId = shareBtn.dataset.shareId;
+        const shareUrl = `${window.location.origin}${window.location.pathname}${window.location.search}#item-${encodeURIComponent(shareId)}`;
+        copyText(shareUrl, shareBtn, '内推直达链接已复制，可发至社团群');
         return;
       }
       const editBtn = event.target.closest('[data-admin-edit]');
@@ -1939,7 +2455,7 @@
       }
       const copy = event.target.closest('[data-copy]');
       if (copy) {
-        copyText(copy.dataset.copy);
+        copyText(copy.dataset.copy, copy, copy.dataset.copyToast || '已复制到剪贴板');
         return;
       }
       const close = event.target.closest('[data-close]');
@@ -1955,14 +2471,67 @@
     });
 
     document.addEventListener('keydown', (event) => {
+      if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const tag = document.activeElement?.tagName || '';
+        const anyModal = [...document.querySelectorAll('.overlay')].some((el) => !el.hidden) || !$('lightbox').hidden;
+        if (!anyModal && !$('homeView').hidden && !/^(INPUT|TEXTAREA|SELECT)$/.test(tag)) {
+          event.preventDefault();
+          $('searchInput').focus();
+        }
+        return;
+      }
       if (event.key !== 'Escape') return;
       if (!$('lightbox').hidden) {
         closeLightbox();
         return;
       }
       const openModal = [...document.querySelectorAll('.overlay')].find((item) => !item.hidden);
-      if (openModal) closeOverlay(openModal.id);
+      if (openModal) {
+        closeOverlay(openModal.id);
+        return;
+      }
+      if (openDropdownKey) {
+        const closedKey = openDropdownKey;
+        closeFilterDropdowns();
+        document.querySelector(`[data-dd-trigger="${closedKey}"]`)?.focus();
+      }
     });
+
+    const handleRouteStateChange = () => {
+      backNavInFlight = false;
+      openDropdownKey = '';
+      if (!$('lightbox').hidden) closeLightbox();
+      document.querySelectorAll('.overlay').forEach((overlay) => {
+        if (!overlay.hidden) closeOverlay(overlay.id);
+      });
+      const route = parseRouteHash();
+      if (route.type === 'admin' && !isAdmin) {
+        openOverlay('loginOverlay');
+        return;
+      }
+      if (!unlocked) {
+        if (route.type === 'detail') pendingRouteDetailId = route.id;
+        return;
+      }
+      if (route.type === 'detail') {
+        const match = records.find((r) => r.id.toLowerCase() === route.id && (isAdmin || r.status === 'active'));
+        if (match) {
+          if (currentDetailId !== match.id) {
+            openDetail(match.id, { pushHistory: false });
+          }
+        } else {
+          clearItemRouteHash();
+          goHome({ fromPopState: true });
+          showToast('该内推不存在或已下架');
+        }
+        return;
+      }
+      if (!$('detailView').hidden) {
+        goHome({ fromPopState: true });
+      }
+    };
+
+    window.addEventListener('popstate', handleRouteStateChange);
 
     $('closeLightbox').addEventListener('click', closeLightbox);
     $('lightbox').addEventListener('click', (event) => {
@@ -2001,8 +2570,23 @@
     });
     window.addEventListener('pageshow', checkIdleLogout);
     window.addEventListener('storage', (event) => {
+      if (event.key === BOOKMARK_KEY) {
+        bookmarks = readBookmarks();
+        if (unlocked) {
+          render();
+          if (currentDetailId) {
+            const item = records.find((r) => r.id === currentDetailId);
+            if (item) renderDetailTopActions(item);
+          }
+        }
+        return;
+      }
       if (event.key === ADMIN_PULSE_KEY && event.newValue) {
         handleAdminPacket(event.newValue);
+        return;
+      }
+      if (event.key === VISITOR_TOKEN_LOCAL_KEY && !event.newValue && unlocked && !isAdmin) {
+        exitVisitorPortal();
         return;
       }
       if (event.key === SESSION_KEY && !event.newValue && isAdmin) {
@@ -2028,7 +2612,15 @@
       return;
     }
 
+    if ('scrollRestoration' in history) {
+      history.scrollRestoration = 'manual';
+    }
     purgeLegacyPasscodes();
+    bookmarks = readBookmarks();
+    const initialRoute = parseRouteHash();
+    if (initialRoute.type === 'detail') {
+      pendingRouteDetailId = initialRoute.id;
+    }
     bindEvents();
     syncChromeState();
 
@@ -2062,7 +2654,12 @@
     if (saved) {
       try {
         const ok = await unlockPortal({ visitorToken: saved.token, remember: saved.persisted, silent: true });
-        if (ok) return;
+        if (ok) {
+          if (window.location.hash === '#admin' && !isAdmin) {
+            openOverlay('loginOverlay');
+          }
+          return;
+        }
         clearSavedVisitorToken();
         showToast('验证状态已过期或社团群号已更新，请重新验证');
       } catch {

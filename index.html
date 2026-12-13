@@ -18,6 +18,7 @@
       <strong>GameBridge</strong>
       <small>南哪游戏设计内推平台</small>
     </a>
+    <button class="btn quiet small" type="button" id="visitorLogoutBtn" hidden>退出</button>
     <div class="topbar-actions" id="adminTopbar" hidden>
       <span class="admin-badge" id="adminBadge">管理员模式</span>
       <button class="btn small" type="button" id="openSettings">站点与群号设置</button>
@@ -30,16 +31,11 @@
 </header>
 
 <main class="shell">
-  <!-- 访客准入验证页（输入社团 QQ 群号后解锁） -->
+  <!-- 访客准入验证页 -->
   <section id="gateView">
     <div class="gate-wrap">
       <div class="gate-card">
-        <span class="gate-badge">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
-          社团成员访问验证
-        </span>
         <h1>欢迎来到 GameBridge</h1>
-        <p>本平台面向南哪游戏设计社团同学开放，请输入社团 QQ 群号进入内推大厅。</p>
 
         <div class="alert-box warn" id="setupNotice" hidden>
           当前尚未填写云端数据库连接配置。请按项目根目录 <code>DEPLOY.md</code> 指引完成 Supabase 初始化，并在 <code>config.js</code> 中填入 <code>SUPABASE_URL</code> 与 <code>SUPABASE_ANON_KEY</code>。
@@ -47,19 +43,14 @@
 
         <form class="gate-form" id="gateForm">
           <div class="field">
-            <label for="gateCodeInput">社团 QQ 群号</label>
-            <input id="gateCodeInput" name="accessCode" type="text" inputmode="numeric" autocomplete="off" required placeholder="请输入社团 QQ 群号">
+            <label for="gateCodeInput">令牌</label>
+            <input id="gateCodeInput" name="accessCode" type="text" inputmode="numeric" autocomplete="off" required>
           </div>
-          <label class="remember-row">
-            <input id="gateRemember" type="checkbox">
-            <span>在此私人设备记住验证状态 7 天（仅存短期签名凭证，公共电脑请勿勾选）</span>
-          </label>
           <div class="alert-box error" id="gateError" hidden></div>
           <button class="btn primary full-width" type="submit" id="gateSubmitBtn">验证并进入</button>
         </form>
 
         <div class="gate-divider">
-          <span>社团管理团队维护？</span>
           <button class="text-btn" type="button" id="gateAdminLoginBtn">管理员登录</button>
         </div>
       </div>
@@ -70,12 +61,10 @@
   <section id="homeView" hidden>
     <div class="intro">
       <div>
-        <h1>找到心仪的内推机会</h1>
-        <p>面向社团同学，集中查看游戏行业实习、校招与社招信息。</p>
-        <div class="principles">
-          <span class="principle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>平台不收取任何费用</span>
-          <span class="principle"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>不接取任何广告</span>
-        </div>
+        <h1>内推信息汇总</h1>
+        <p class="compliance-note">
+          声明：本站为社团内部非营利信息汇总，不收费、不接广告；岗位仅供参考，以用人单位官方渠道为准，内推信息请勿外传。
+        </p>
       </div>
       <aside class="community" aria-label="社团发布渠道">
         <button class="qr-box" type="button" id="communityQrBtn" aria-label="查看社团群二维码">社团群二维码</button>
@@ -89,23 +78,21 @@
     <div class="search-panel">
       <label class="search-box">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.7"/><path d="m15.5 15.5 4.3 4.3"/></svg>
-        <input id="searchInput" type="search" placeholder="搜索公司、岗位、城市、描述或内推码" aria-label="搜索内推信息">
+        <input id="searchInput" type="search" placeholder="搜索公司、岗位或城市" aria-label="搜索内推信息">
       </label>
-      <button class="btn filter-trigger" type="button" id="openFilters">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M7 12h10M10 17h4"/></svg>
-        筛选
-        <span class="filter-count" id="filterCount" hidden>0</span>
-      </button>
     </div>
 
+    <div class="filter-bar" id="filterBar" aria-label="筛选与排序"></div>
+
+    <div class="active-filters" id="activeFilters" hidden aria-label="已选筛选条件"></div>
+
     <div class="result-bar">
-      <span id="resultCount"></span>
-      <div class="status-tabs" id="adminStatusTabs" hidden role="tablist" aria-label="按状态查看">
-        <button class="status-tab active" type="button" data-status-tab="all">全部</button>
-        <button class="status-tab" type="button" data-status-tab="active">上架中</button>
-        <button class="status-tab" type="button" data-status-tab="archived">已下架</button>
+      <div class="result-summary">
+        <span id="resultCount"></span>
       </div>
-      <button class="text-btn" type="button" id="resetAll" hidden>清除搜索与筛选</button>
+      <div class="result-controls">
+        <button class="text-btn" type="button" id="resetAll" hidden>清除筛选</button>
+      </div>
     </div>
 
     <div class="cards" id="cards"></div>
@@ -117,41 +104,14 @@
       <button class="btn quiet" type="button" id="detailBack">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>返回机会列表
       </button>
-      <div class="detail-admin-actions" id="detailAdminActions" hidden></div>
+      <div class="detail-top-actions">
+        <div class="detail-member-actions" id="detailMemberActions"></div>
+        <div class="detail-admin-actions" id="detailAdminActions" hidden></div>
+      </div>
     </div>
     <div id="detailContent"></div>
   </section>
 </main>
-
-<footer class="footer">
-  <div class="shell footer-inner">
-    <span>GameBridge · 由南哪游戏设计组织维护</span>
-    <div class="footer-links">
-      <button class="text-btn muted" type="button" id="visitorLockBtn" hidden>锁定退出</button>
-      <button class="text-btn muted" type="button" id="footerAdminBtn">管理员入口</button>
-    </div>
-  </div>
-</footer>
-
-<!-- 筛选抽屉 / 弹窗 -->
-<div class="overlay" id="filterOverlay" hidden>
-  <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="filterTitle">
-    <div class="dialog-head">
-      <div>
-        <h2 id="filterTitle">筛选内推机会</h2>
-        <p>同组多选取并集，不同组之间取交集。</p>
-      </div>
-      <button class="icon-btn" type="button" data-close="filterOverlay" aria-label="关闭筛选">
-        <svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
-      </button>
-    </div>
-    <div class="dialog-body" id="filterGroups"></div>
-    <div class="dialog-footer spread">
-      <button class="text-btn" type="button" id="clearFilters">清空全部</button>
-      <button class="btn primary" type="button" id="applyFilters">查看结果</button>
-    </div>
-  </section>
-</div>
 
 <!-- 管理员：新增 / 编辑内推弹窗 -->
 <div class="overlay" id="editorOverlay" hidden>
@@ -169,30 +129,22 @@
       <input type="hidden" id="editorId" name="id">
       <div class="dialog-body">
         <div class="form-grid two-col">
-          <div class="field">
+          <div class="field full">
             <label for="company">公司名称 *</label>
             <input id="company" name="company" required maxlength="80" placeholder="例如：米哈游">
           </div>
           <div class="field">
-            <label for="companyType">公司类型 *</label>
-            <select id="companyType" name="companyType" required>
-              <option value="">请选择</option>
-              <option value="游戏研发">游戏研发</option>
-              <option value="游戏发行">游戏发行</option>
-              <option value="独立工作室">独立工作室</option>
-              <option value="平台与服务">平台与服务</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="roleCategory">招聘岗位类别 *</label>
+            <label for="roleCategory">岗位类别 *</label>
             <select id="roleCategory" name="roleCategory" required>
               <option value="">请选择</option>
+              <option value="策划">策划</option>
               <option value="技术">技术</option>
               <option value="产品">产品</option>
               <option value="设计">设计</option>
               <option value="运营">运营</option>
               <option value="市场">市场</option>
               <option value="职能">职能</option>
+              <option value="其他">其他</option>
             </select>
           </div>
           <div class="field">
@@ -205,6 +157,7 @@
               <label class="check-option"><input type="checkbox" name="recruitment" value="实习"><span>实习</span></label>
               <label class="check-option"><input type="checkbox" name="recruitment" value="校招"><span>校招</span></label>
               <label class="check-option"><input type="checkbox" name="recruitment" value="社招"><span>社招</span></label>
+              <label class="check-option"><input type="checkbox" name="recruitment" value="其他"><span>其他</span></label>
             </div>
           </div>
           <div class="field">
@@ -219,10 +172,14 @@
             </select>
           </div>
           <div class="field">
-            <label for="code">内推码 / 投递链接 *</label>
-            <input id="code" name="code" required maxlength="120" placeholder="填写完整内推码或专属投递码">
+            <label for="code">内推码 *</label>
+            <input id="code" name="code" required maxlength="120" placeholder="填写内推码">
           </div>
           <div class="field">
+            <label for="applyUrl">投递链接（选填）</label>
+            <input id="applyUrl" name="applyUrl" type="text" maxlength="500" placeholder="https://...">
+          </div>
+          <div class="field full">
             <label for="contact">联系方式 *</label>
             <input id="contact" name="contact" required maxlength="160" placeholder="微信、QQ 或工作邮箱">
             <small>请确认已获内推校友授权公开，优先填写工作邮箱或内推群；仅同学点开详情时按需加载。</small>
@@ -230,7 +187,7 @@
           <div class="field full">
             <label for="coverImage">内推封面图片（选填）</label>
             <input id="coverImage" name="coverImage" type="file" accept="image/png,image/jpeg,image/webp">
-            <small>上传后在浏览器自动压缩为轻量 WebP；不上传时使用公司首字专属渐变封面。</small>
+            <small>上传后在浏览器自动压缩为轻量 WebP；不上传时使用公司名称专属渐变封面。</small>
             <div class="image-preview-row" id="coverPreviewRow" hidden>
               <img id="coverPreviewImg" alt="封面预览">
               <span>已设置自定义封面图</span>
@@ -238,8 +195,8 @@
             </div>
           </div>
           <div class="field full">
-            <label for="description">具体描述 *</label>
-            <textarea id="description" name="description" required maxlength="4000" placeholder="补充部门/项目方向、适用人群、投递注意事项等"></textarea>
+            <label for="description">具体描述（选填）</label>
+            <textarea id="description" name="description" maxlength="4000" placeholder="补充部门/项目方向、适用人群、投递注意事项等"></textarea>
           </div>
           <div class="field full" id="editorErrorWrap" hidden>
             <div class="alert-box error" id="editorError"></div>
@@ -260,7 +217,6 @@
     <div class="dialog-head">
       <div>
         <h2 id="loginTitle">管理员登录</h2>
-        <p>使用社团管理团队账号登录以发布或编辑内推。</p>
       </div>
       <button class="icon-btn" type="button" data-close="loginOverlay" aria-label="关闭管理员登录">
         <svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
@@ -270,17 +226,13 @@
       <div class="dialog-body">
         <div class="form-grid">
           <div class="field">
-            <label for="loginEmail">管理员邮箱</label>
-            <input id="loginEmail" name="email" type="email" required maxlength="254" autocomplete="username" placeholder="admin@example.com">
+            <label for="loginEmail">账号</label>
+            <input id="loginEmail" name="email" type="email" required maxlength="254" autocomplete="username">
           </div>
           <div class="field">
             <label for="loginPassword">密码</label>
-            <input id="loginPassword" name="password" type="password" required maxlength="256" autocomplete="current-password" placeholder="输入管理员密码">
+            <input id="loginPassword" name="password" type="password" required maxlength="256" autocomplete="current-password">
           </div>
-          <label class="remember-row">
-            <input id="loginPersist" type="checkbox">
-            <span>在此私人设备保持登录 7 天（公共电脑请勿勾选）</span>
-          </label>
           <div class="alert-box error" id="loginError" hidden></div>
         </div>
       </div>
@@ -298,7 +250,6 @@
     <div class="dialog-head">
       <div>
         <h2 id="settingsTitle">站点与群号设置</h2>
-        <p>调整访客准入 QQ 群号及首页社团公告栏。</p>
       </div>
       <button class="icon-btn" type="button" data-close="settingsOverlay" aria-label="关闭站点设置">
         <svg viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
@@ -311,7 +262,6 @@
           <div class="field">
             <label for="newAccessCode">更新准入 QQ 群号（不修改请留空）</label>
             <input id="newAccessCode" name="newAccessCode" type="text" inputmode="numeric" autocomplete="off" maxlength="32" placeholder="留空保持原群号不变；输入 5～20 位数字群号则立即替换">
-            <small>群号在服务端仅以加盐哈希保存；修改后旧群号及所有设备已记住的验证状态立即失效。</small>
           </div>
 
           <h3 class="form-section-title">2. 首页社团信息栏</h3>
