@@ -49,11 +49,11 @@ begin
 end $$;
 
 alter table public.opportunities add constraint opportunities_role_category_check check (
-  role_category in ('策划', '技术', '产品', '设计', '运营', '市场', '职能', '其他')
+  role_category in ('策划', '技术', '产品', '设计', '运营', '市场', '职能', '其他', '不限')
 );
 alter table public.opportunities add constraint opportunities_recruitment_check check (
-  cardinality(recruitment) between 1 and 4
-  and recruitment <@ array['实习', '校招', '社招', '其他']::text[]
+  cardinality(recruitment) between 1 and 5
+  and recruitment <@ array['实习', '校招', '社招', '其他', '不限']::text[]
 );
 alter table public.opportunities add constraint opportunities_description_check check (
   char_length(description) <= 4000

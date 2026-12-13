@@ -1327,10 +1327,17 @@
   }
 
   function itemMatchesGroupValue(item, key, val) {
-    if (key === 'cities' && val === '其他') {
-      return item.cities.some((c) => c === '其他' || !PRESET_CITIES.includes(c));
+    if (key === 'roleCategory') {
+      return item.roleCategory === val || item.roleCategory === '不限';
     }
-    return item[key].includes(val);
+    if (key === 'cities') {
+      if (item.cities.includes('不限')) return true;
+      if (val === '其他') {
+        return item.cities.some((c) => c === '其他' || !PRESET_CITIES.includes(c));
+      }
+      return item.cities.includes(val);
+    }
+    return item[key].includes(val) || item[key].includes('不限');
   }
 
   function baseScopedRecords() {
@@ -1963,9 +1970,10 @@
     errWrap.hidden = true;
 
     const formData = new FormData(event.target);
-    const recruitment = formData.getAll('recruitment').map(String);
+    const rawRecruitment = formData.getAll('recruitment').map(String);
+    const recruitment = rawRecruitment.includes('不限') ? ['不限'] : rawRecruitment;
     if (!recruitment.length) {
-      errEl.textContent = '请至少勾选一种招聘类型（实习 / 校招 / 社招 / 其他）';
+      errEl.textContent = '请至少勾选一种招聘类型（实习 / 校招 / 社招 / 其他 / 不限）';
       errWrap.hidden = false;
       return;
     }
@@ -1974,7 +1982,8 @@
       .split(/[、,，/;\s]+/)
       .map((v) => v.trim().slice(0, 24))
       .filter(Boolean);
-    const cities = [...new Set(rawCities)].slice(0, 20);
+    const dedupCities = [...new Set(rawCities)].slice(0, 20);
+    const cities = dedupCities.includes('不限') ? ['不限'] : dedupCities;
     if (!cities.length) {
       errEl.textContent = '请至少填写一个工作城市';
       errWrap.hidden = false;
@@ -2433,6 +2442,20 @@
     });
 
     // Editor & Settings Forms
+    $('editorForm').addEventListener('change', (event) => {
+      const box = event.target;
+      if (!(box instanceof HTMLInputElement) || box.name !== 'recruitment' || !box.checked) return;
+      const allBoxes = [...document.querySelectorAll('#editorForm input[name="recruitment"]')];
+      if (box.value === '不限') {
+        allBoxes.forEach((other) => {
+          if (other !== box) other.checked = false;
+        });
+      } else {
+        allBoxes.forEach((other) => {
+          if (other.value === '不限') other.checked = false;
+        });
+      }
+    });
     $('editorForm').addEventListener('submit', handleEditorSubmit);
     $('clearCoverBtn').addEventListener('click', () => {
       editorCoverDraft = '';
