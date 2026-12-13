@@ -1,17 +1,18 @@
 :root {
-  --canvas: oklch(0.978 0.008 150);
-  --surface: oklch(0.995 0.003 150);
-  --ink: oklch(0.25 0.025 155);
-  --muted: oklch(0.48 0.02 155);
-  --line: oklch(0.9 0.014 150);
-  --brand: oklch(0.43 0.09 155);
-  --brand-hover: oklch(0.36 0.08 155);
-  --brand-soft: oklch(0.94 0.025 150);
+  --canvas: oklch(0.978 0.006 325);
+  --surface: oklch(0.996 0.002 325);
+  --ink: oklch(0.23 0.024 325);
+  --muted: oklch(0.47 0.02 325);
+  --line: oklch(0.905 0.012 325);
+  /* C:50 M:100 Y:0 K:40 南大紫主色阶 */
+  --brand: oklch(0.38 0.155 330);
+  --brand-hover: oklch(0.32 0.14 330);
+  --brand-soft: oklch(0.945 0.026 328);
   --warning: oklch(0.48 0.09 70);
   --warning-soft: oklch(0.95 0.035 80);
   --danger: oklch(0.48 0.16 25);
   --danger-soft: oklch(0.95 0.03 25);
-  --shadow: 0 16px 48px oklch(0.24 0.03 155 / 0.12);
+  --shadow: 0 16px 48px oklch(0.22 0.035 328 / 0.12);
   --radius: 16px;
   --font: "Noto Sans SC", "PingFang SC", "Source Han Sans SC", "Microsoft YaHei", sans-serif;
 }
@@ -60,7 +61,7 @@ a:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 3px solid oklch(0.67 0.1 155);
+  outline: 3px solid oklch(0.62 0.13 330);
   outline-offset: 3px;
 }
 
@@ -125,30 +126,11 @@ svg {
   margin-right: auto;
 }
 
-.brand-mark {
-  display: grid;
-  grid-template-columns: 9px 9px;
-  gap: 3px;
-  transform: rotate(-8deg);
-}
-
-.brand-mark i {
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
-  background: var(--brand);
-}
-
-.brand-mark i:nth-child(2) {
-  opacity: 0.45;
-}
-
-.brand-mark i:nth-child(3) {
-  opacity: 0.7;
-}
-
-.brand-mark i:nth-child(4) {
-  background: var(--ink);
+.brand-logo {
+  width: 34px;
+  height: 34px;
+  object-fit: contain;
+  flex: none;
 }
 
 .brand strong {
@@ -209,7 +191,7 @@ svg {
 
 .btn:hover:not(:disabled) {
   background: var(--brand-soft);
-  border-color: oklch(0.78 0.04 150);
+  border-color: oklch(0.79 0.048 328);
 }
 
 .btn:active:not(:disabled) {
@@ -304,7 +286,7 @@ main {
   border: 1px solid var(--line);
   border-radius: 20px;
   background: var(--surface);
-  box-shadow: 0 12px 36px oklch(0.24 0.03 155 / 0.06);
+  box-shadow: 0 12px 36px oklch(0.22 0.035 328 / 0.06);
 }
 
 .gate-card h1 {
@@ -413,7 +395,7 @@ main {
   height: 76px;
   flex: none;
   padding: 0;
-  border: 1px dashed oklch(0.68 0.03 150);
+  border: 1px dashed oklch(0.68 0.035 328);
   border-radius: 10px;
   overflow: hidden;
   display: grid;
@@ -472,7 +454,7 @@ main {
 }
 
 .search-box input::placeholder {
-  color: oklch(0.55 0.02 155);
+  color: oklch(0.55 0.02 325);
 }
 
 .filter-bar {
@@ -508,7 +490,7 @@ main {
 }
 
 .filter-select-btn:hover {
-  border-color: oklch(0.76 0.04 150);
+  border-color: oklch(0.77 0.048 328);
   background: var(--brand-soft);
 }
 
@@ -687,7 +669,7 @@ main {
   align-items: center;
   gap: 5px;
   padding: 3px 9px 3px 10px;
-  border: 1px solid oklch(0.82 0.04 150);
+  border: 1px solid oklch(0.83 0.045 328);
   border-radius: 7px;
   background: var(--brand-soft);
   color: var(--brand);
@@ -696,7 +678,7 @@ main {
 }
 
 .active-chip:hover {
-  background: oklch(0.89 0.04 150);
+  background: oklch(0.90 0.042 328);
 }
 
 .active-chip svg {
@@ -754,8 +736,8 @@ main {
 
 .opportunity:hover {
   transform: translateY(-3px);
-  border-color: oklch(0.78 0.04 150);
-  box-shadow: 0 10px 28px oklch(0.25 0.03 155 / 0.07);
+  border-color: oklch(0.79 0.048 328);
+  box-shadow: 0 10px 28px oklch(0.22 0.035 328 / 0.08);
 }
 
 .opportunity.is-archived {
@@ -779,29 +761,29 @@ main {
   overflow: hidden;
   border: 0;
   display: block;
-  color: oklch(0.98 0.01 150);
+  color: oklch(0.985 0.008 328);
   isolation: isolate;
-  background: linear-gradient(135deg, hsl(158 46% 38%), hsl(192 56% 24%));
+  background: linear-gradient(135deg, hsl(306 76% 30%), hsl(278 62% 20%));
 }
 
-.cover-t0 { background: linear-gradient(135deg, hsl(156 46% 40%), hsl(188 58% 24%)); }
-.cover-t1 { background: linear-gradient(135deg, hsl(208 52% 42%), hsl(236 55% 26%)); }
-.cover-t2 { background: linear-gradient(135deg, hsl(174 48% 38%), hsl(204 58% 24%)); }
-.cover-t3 { background: linear-gradient(135deg, hsl(248 42% 45%), hsl(278 50% 27%)); }
-.cover-t4 { background: linear-gradient(135deg, hsl(24 56% 44%), hsl(352 50% 28%)); }
-.cover-t5 { background: linear-gradient(135deg, hsl(140 42% 38%), hsl(168 54% 23%)); }
-.cover-t6 { background: linear-gradient(135deg, hsl(195 54% 40%), hsl(222 58% 25%)); }
-.cover-t7 { background: linear-gradient(135deg, hsl(332 45% 43%), hsl(286 48% 26%)); }
-.cover-t8 { background: linear-gradient(135deg, hsl(38 56% 42%), hsl(16 56% 27%)); }
-.cover-t9 { background: linear-gradient(135deg, hsl(224 48% 43%), hsl(255 52% 26%)); }
-.cover-t10 { background: linear-gradient(135deg, hsl(166 50% 37%), hsl(142 52% 23%)); }
-.cover-t11 { background: linear-gradient(135deg, hsl(268 42% 43%), hsl(218 52% 26%)); }
+.cover-t0 { background: linear-gradient(135deg, hsl(306 76% 31%), hsl(280 64% 20%)); }
+.cover-t1 { background: linear-gradient(135deg, hsl(292 58% 36%), hsl(262 56% 23%)); }
+.cover-t2 { background: linear-gradient(135deg, hsl(318 64% 34%), hsl(292 60% 21%)); }
+.cover-t3 { background: linear-gradient(135deg, hsl(272 50% 40%), hsl(298 58% 23%)); }
+.cover-t4 { background: linear-gradient(135deg, hsl(334 56% 38%), hsl(304 62% 22%)); }
+.cover-t5 { background: linear-gradient(135deg, hsl(256 48% 41%), hsl(284 54% 24%)); }
+.cover-t6 { background: linear-gradient(135deg, hsl(300 62% 33%), hsl(248 52% 24%)); }
+.cover-t7 { background: linear-gradient(135deg, hsl(324 52% 37%), hsl(276 54% 23%)); }
+.cover-t8 { background: linear-gradient(135deg, hsl(344 50% 39%), hsl(310 58% 23%)); }
+.cover-t9 { background: linear-gradient(135deg, hsl(284 52% 38%), hsl(252 54% 24%)); }
+.cover-t10 { background: linear-gradient(135deg, hsl(312 68% 32%), hsl(338 56% 22%)); }
+.cover-t11 { background: linear-gradient(135deg, hsl(266 46% 40%), hsl(306 60% 23%)); }
 
 .cover::before,
 .cover::after {
   content: "";
   position: absolute;
-  border: 1px solid oklch(0.98 0.01 150 / 0.3);
+  border: 1px solid oklch(0.985 0.01 328 / 0.28);
   border-radius: 50%;
   z-index: -1;
 }
@@ -832,7 +814,7 @@ main {
   line-height: 1.25;
   letter-spacing: -0.02em;
   overflow-wrap: anywhere;
-  text-shadow: 0 3px 18px oklch(0.2 0.04 150 / 0.2);
+  text-shadow: 0 3px 18px oklch(0.18 0.05 328 / 0.24);
 }
 
 .cover-word {
@@ -905,7 +887,7 @@ main {
 .bookmark-icon-btn[aria-pressed="true"] {
   color: var(--brand);
   background: var(--brand-soft);
-  border-color: oklch(0.84 0.04 150);
+  border-color: oklch(0.84 0.045 328);
 }
 
 .bookmark-icon-btn svg {
@@ -981,7 +963,7 @@ main {
 
 .card-desc {
   margin: 0 0 10px;
-  color: oklch(0.4 0.02 155);
+  color: oklch(0.39 0.02 325);
   font-size: 12px;
   line-height: 1.5;
   display: -webkit-box;
@@ -994,8 +976,10 @@ main {
   margin-top: auto;
   padding-top: 9px;
   border-top: 1px solid var(--line);
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .code-row {
@@ -1076,7 +1060,7 @@ main {
 }
 
 .copy-btn:hover {
-  background: oklch(0.89 0.04 150);
+  background: oklch(0.90 0.042 328);
 }
 
 .copy-btn.ghost {
@@ -1125,7 +1109,7 @@ main {
 .empty {
   grid-column: 1 / -1;
   padding: 56px 20px;
-  border: 1px dashed oklch(0.78 0.03 150);
+  border: 1px dashed oklch(0.79 0.035 328);
   border-radius: var(--radius);
   background: var(--surface);
   text-align: center;
@@ -1269,7 +1253,7 @@ main {
   line-height: 1.65;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  color: oklch(0.32 0.02 155);
+  color: oklch(0.31 0.02 325);
 }
 
 /* Overlays & Modals */
@@ -1280,7 +1264,7 @@ main {
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  background: oklch(0.18 0.02 155 / 0.48);
+  background: oklch(0.16 0.025 328 / 0.48);
   padding: 0;
 }
 
@@ -1459,7 +1443,7 @@ main {
 }
 
 .check-option input:focus-visible + span {
-  outline: 3px solid oklch(0.67 0.1 155);
+  outline: 3px solid oklch(0.62 0.13 330);
   outline-offset: 3px;
 }
 
@@ -1471,7 +1455,7 @@ main {
   display: grid;
   place-items: center;
   padding: 56px 16px 16px;
-  background: oklch(0.15 0.02 155 / 0.9);
+  background: oklch(0.14 0.025 328 / 0.9);
 }
 
 .lightbox img {

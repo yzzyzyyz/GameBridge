@@ -20,6 +20,7 @@ const ALLOWED_FILES = new Set([
   '/styles.css',
   '/config.js',
   '/app.js',
+  '/logo.png',
   '/robots.txt',
   '/favicon.ico'
 ]);
