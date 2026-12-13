@@ -7,7 +7,7 @@
 <meta name="robots" content="noindex, nofollow, noarchive">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://fnfkmmwhranqvwrtdhgq.supabase.co; object-src 'none'; frame-src 'none'; worker-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'self';">
 <meta name="theme-color" content="#f8f6f8">
-<title>GameBridge · 南哪游戏设计内推平台</title>
+<title>GameBridge · 南哪游戏设计组织内推平台</title>
 <link rel="preconnect" href="https://fnfkmmwhranqvwrtdhgq.supabase.co" crossorigin>
 <link rel="icon" type="image/png" href="./logo.png">
 <link rel="stylesheet" href="./styles.css">
@@ -18,7 +18,7 @@
     <a class="brand" id="brandHome" href="./" aria-label="GameBridge 首页">
       <img class="brand-logo" src="./logo.png" alt="" width="34" height="34">
       <strong>GameBridge</strong>
-      <small>南哪游戏设计内推平台</small>
+      <small>南哪游戏设计组织内推平台</small>
     </a>
     <button class="btn quiet small" type="button" id="visitorLogoutBtn" hidden>退出</button>
     <div class="topbar-actions" id="adminTopbar" hidden>
@@ -73,14 +73,14 @@
       <div>
         <h1>内推信息汇总</h1>
         <p class="compliance-note">
-          声明：本站为社团内部非营利信息汇总，不收费、不接广告；岗位仅供参考，以用人单位官方渠道为准，内推信息请勿外传。
+          声明：本站为组织内部非营利信息汇总，不收费、不接广告；岗位仅供参考，以用人单位官方渠道为准，内推信息请勿外传。
         </p>
       </div>
-      <aside class="community" aria-label="社团发布渠道">
-        <button class="qr-box" type="button" id="communityQrBtn" aria-label="查看社团群二维码">社团群二维码</button>
+      <aside class="community" aria-label="组织发布渠道">
+        <button class="qr-box" type="button" id="communityQrBtn" aria-label="查看组织群二维码">组织群二维码</button>
         <div class="community-copy">
           <strong id="communityTitle">需要发布内推信息？</strong>
-          <p id="communityBody">内推信息由社团管理团队统一维护发布；如需提供内推机会，请在社团群内联系管理员。</p>
+          <p id="communityBody">内推信息由组织管理团队统一维护发布；如需提供内推机会，请在组织群内联系管理员。</p>
         </div>
       </aside>
     </div>
@@ -270,32 +270,32 @@
     <form id="settingsForm">
       <div class="dialog-body">
         <div class="form-grid">
-          <h3 class="form-section-title">1. 访客准入验证（社团 QQ 群号）</h3>
+          <h3 class="form-section-title">1. 访客准入验证（组织 QQ 群号）</h3>
           <div class="field">
             <label for="newAccessCode">更新准入 QQ 群号（不修改请留空）</label>
             <input id="newAccessCode" name="newAccessCode" type="text" inputmode="numeric" autocomplete="off" maxlength="32" placeholder="留空保持原群号不变；输入 5～20 位数字群号则立即替换">
           </div>
 
-          <h3 class="form-section-title">2. 首页社团信息栏</h3>
+          <h3 class="form-section-title">2. 首页组织信息栏</h3>
           <div class="field">
             <label for="noticeTitleInput">信息栏标题 *</label>
             <input id="noticeTitleInput" name="noticeTitle" required maxlength="80" placeholder="例如：需要发布内推信息？">
           </div>
           <div class="field">
             <label for="noticeBodyInput">信息栏说明与管理员联系方式 *</label>
-            <textarea id="noticeBodyInput" name="noticeBody" required maxlength="500" placeholder="填写投稿说明、社团群提示或管理员联系方式"></textarea>
+            <textarea id="noticeBodyInput" name="noticeBody" required maxlength="500" placeholder="填写投稿说明、组织群提示或管理员联系方式"></textarea>
           </div>
           <div class="field">
             <label for="qrCaptionInput">无二维码时的占位文字 *</label>
-            <input id="qrCaptionInput" name="qrCaption" required maxlength="40" placeholder="例如：社团群二维码">
+            <input id="qrCaptionInput" name="qrCaption" required maxlength="40" placeholder="例如：组织群二维码">
           </div>
           <div class="field">
-            <label for="qrImageInput">社团群二维码图片（选填）</label>
+            <label for="qrImageInput">组织群二维码图片（选填）</label>
             <input id="qrImageInput" name="qrImage" type="file" accept="image/png,image/jpeg,image/webp">
             <small>上传后自动压缩保存，访客点击首页二维码可放大扫码。</small>
             <div class="image-preview-row" id="qrPreviewRow" hidden>
               <img id="qrPreviewImg" alt="二维码预览">
-              <span>已设置社团群二维码</span>
+              <span>已设置组织群二维码</span>
               <button class="text-btn" type="button" id="clearQrBtn">移除二维码</button>
             </div>
           </div>

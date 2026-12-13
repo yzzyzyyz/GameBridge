@@ -3,7 +3,7 @@
 --
 -- 安全提示：请将本脚本【复制到 Supabase 网页端 SQL Editor】中修改邮箱后执行，
 --          不要把真实邮箱、QQ 群号或密码提交到公开的 GitHub 仓库中！
---          社团 QQ 群号无需写在此脚本里——初始化完成后，直接用管理员账号登录网页，
+--          组织 QQ 群号无需写在此脚本里——初始化完成后，直接用管理员账号登录网页，
 --          在右上角「站点与群号设置」中可视化设置即可。
 -- 说明：已上线项目请直接运行 supabase/security-patch-2.sql（无需修改邮箱，不清空白名单）。
 -- ============================================================================
@@ -58,9 +58,9 @@ end $$;
 create table if not exists public.site_settings (
   id int primary key default 1 check (id = 1),
   notice_title text not null default '需要发布内推信息？' check (char_length(trim(notice_title)) between 1 and 80),
-  notice_body text not null default '内推信息由社团管理团队统一维护发布；如需提供内推机会，请在社团群内联系管理员。' check (char_length(trim(notice_body)) between 1 and 500),
+  notice_body text not null default '内推信息由组织管理团队统一维护发布；如需提供内推机会，请在组织群内联系管理员。' check (char_length(trim(notice_body)) between 1 and 500),
   qr_image text not null default '',
-  qr_caption text not null default '社团群二维码' check (char_length(trim(qr_caption)) between 1 and 40),
+  qr_caption text not null default '组织群二维码' check (char_length(trim(qr_caption)) between 1 and 40),
   updated_at timestamptz not null default now()
 );
 
@@ -554,7 +554,7 @@ begin
     return jsonb_build_object(
       'ok', false,
       'error', 'INVALID_CODE',
-      'message', '请输入社团 QQ 群号'
+      'message', '请输入组织 QQ 群号'
     );
   end if;
 
@@ -609,7 +609,7 @@ begin
   return jsonb_build_object(
     'ok', false,
     'error', 'INVALID_CODE',
-    'message', '社团 QQ 群号不正确，请确认后重试'
+    'message', '组织 QQ 群号不正确，请确认后重试'
   );
 end;
 $$;

@@ -88,6 +88,20 @@ alter table public.opportunities add constraint opportunities_cover_thumb_check 
   )
 );
 
+-- 1.4 站点配置默认文案统一为「组织」，并平滑替换已有记录中的旧表述
+alter table public.site_settings
+  alter column notice_body set default '内推信息由组织管理团队统一维护发布；如需提供内推机会，请在组织群内联系管理员。';
+alter table public.site_settings
+  alter column qr_caption set default '组织群二维码';
+
+update public.site_settings
+set notice_title = replace(notice_title, '社团', '组织'),
+    notice_body = replace(notice_body, '社团', '组织'),
+    qr_caption = replace(qr_caption, '社团', '组织')
+where notice_title like '%社团%'
+   or notice_body like '%社团%'
+   or qr_caption like '%社团%';
+
 -- ----------------------------------------------------------------------------
 -- 2. 内部安全辅助函数（全部禁止外部 API 角色直接调用）
 -- ----------------------------------------------------------------------------
@@ -432,7 +446,7 @@ begin
     return jsonb_build_object(
       'ok', false,
       'error', 'INVALID_CODE',
-      'message', '请输入社团 QQ 群号'
+      'message', '请输入组织 QQ 群号'
     );
   end if;
 
@@ -487,7 +501,7 @@ begin
   return jsonb_build_object(
     'ok', false,
     'error', 'INVALID_CODE',
-    'message', '社团 QQ 群号不正确，请确认后重试'
+    'message', '组织 QQ 群号不正确，请确认后重试'
   );
 end;
 $$;

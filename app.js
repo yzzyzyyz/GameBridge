@@ -51,9 +51,9 @@
 
   const DEFAULT_SETTINGS = {
     notice_title: '需要发布内推信息？',
-    notice_body: '内推信息由社团管理团队统一维护发布；如需提供内推机会，请在社团群内联系管理员。',
+    notice_body: '内推信息由组织管理团队统一维护发布；如需提供内推机会，请在组织群内联系管理员。',
     qr_image: '',
-    qr_caption: '社团群二维码'
+    qr_caption: '组织群二维码'
   };
 
   const rawConfig = window.GAMEBRIDGE_CONFIG || {};
@@ -1037,7 +1037,7 @@
     if (isAdmin && data.access_code_configured === false) {
       setTimeout(() => {
         openSettingsModal();
-        showToast('首次登录：请先设置访客准入社团 QQ 群号');
+        showToast('首次登录：请先设置访客准入组织 QQ 群号');
       }, 150);
     }
   }
@@ -1073,7 +1073,7 @@
   }
 
   function formatPortalError(result) {
-    const base = result?.message || '社团 QQ 群号不正确，请确认后重试';
+    const base = result?.message || '组织 QQ 群号不正确，请确认后重试';
     const wait = Number(result?.retry_after || 0);
     if (wait > 0) {
       const mins = Math.ceil(wait / 60);
@@ -1204,7 +1204,7 @@
       if (!result?.ok || !result.opportunity) {
         if (result?.error === 'INVALID_CODE') {
           exitVisitorPortal();
-          $('gateError').textContent = '验证状态已过期或群号已更新，请重新输入社团 QQ 群号';
+          $('gateError').textContent = '验证状态已过期或群号已更新，请重新输入组织 QQ 群号';
           $('gateError').hidden = false;
         }
         throw new ApiError(formatPortalError(result), { code: String(result?.error || '') });
@@ -1465,10 +1465,10 @@
     const qrSrc = safeImageSrc(siteSettings.qr_image);
     if (qrSrc) {
       qrBtn.classList.add('has-image');
-      qrBtn.innerHTML = `<img src="${esc(qrSrc)}" alt="${esc(siteSettings.qr_caption || '社团群二维码')}">`;
+      qrBtn.innerHTML = `<img src="${esc(qrSrc)}" alt="${esc(siteSettings.qr_caption || '组织群二维码')}">`;
     } else {
       qrBtn.classList.remove('has-image');
-      qrBtn.textContent = siteSettings.qr_caption || '社团群二维码';
+      qrBtn.textContent = siteSettings.qr_caption || '组织群二维码';
     }
   }
 
@@ -2496,7 +2496,7 @@
     $('communityQrBtn').addEventListener('click', () => {
       const qrSrc = safeImageSrc(siteSettings.qr_image);
       if (qrSrc) {
-        openLightbox(qrSrc, siteSettings.qr_caption || '社团群二维码');
+        openLightbox(qrSrc, siteSettings.qr_caption || '组织群二维码');
       } else if (isAdmin) {
         openSettingsModal();
       } else {
@@ -2680,7 +2680,7 @@
       if (shareBtn) {
         const shareId = shareBtn.dataset.shareId;
         const shareUrl = `${window.location.origin}${window.location.pathname}${window.location.search}#item-${encodeURIComponent(shareId)}`;
-        copyText(shareUrl, shareBtn, '内推直达链接已复制，可发至社团群');
+        copyText(shareUrl, shareBtn, '内推直达链接已复制，可发至组织群');
         return;
       }
       const editBtn = event.target.closest('[data-admin-edit]');
@@ -2945,7 +2945,7 @@
           return;
         }
         exitVisitorPortal();
-        showToast('验证状态已过期或社团群号已更新，请重新验证');
+        showToast('验证状态已过期或组织群号已更新，请重新验证');
         return;
       } catch {
         if (bootEpoch !== sessionEpoch) return;
