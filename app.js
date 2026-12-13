@@ -210,13 +210,14 @@
     return Number.isFinite(ms) ? ms : 0;
   }
 
-  function formatFullDate(iso) {
+  function formatDetailDate(iso, includeTime = false) {
     const ms = parseTimeMs(iso);
     if (!ms) return '—';
     const d = new Date(ms);
     const yyyy = d.getFullYear();
     const mm = String(d.getMonth() + 1).padStart(2, '0');
     const dd = String(d.getDate()).padStart(2, '0');
+    if (!includeTime) return `${yyyy}-${mm}-${dd}`;
     const hh = String(d.getHours()).padStart(2, '0');
     const mi = String(d.getMinutes()).padStart(2, '0');
     return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
@@ -1738,7 +1739,7 @@
       : '<strong>无</strong>';
     const createdMs = parseTimeMs(item.createdAt);
     const updatedMs = parseTimeMs(item.updatedAt);
-    const showUpdated = updatedMs && createdMs && Math.abs(updatedMs - createdMs) > 60 * 1000;
+    const showUpdated = isAdmin && updatedMs && createdMs && Math.abs(updatedMs - createdMs) > 60 * 1000;
 
     $('detailContent').innerHTML = `
       <div class="detail-layout">
@@ -1772,8 +1773,8 @@
               <span>投递链接</span>
               ${applyUrlMarkup}
             </div>
-            <div class="info-item"><span>发布时间</span><strong class="card-date">${esc(formatFullDate(item.createdAt))}</strong></div>
-            ${showUpdated ? `<div class="info-item"><span>最近更新</span><strong class="card-date">${esc(formatFullDate(item.updatedAt))}</strong></div>` : ''}
+            <div class="info-item"><span>发布时间</span><strong class="card-date">${esc(formatDetailDate(item.createdAt, isAdmin))}</strong></div>
+            ${showUpdated ? `<div class="info-item"><span>最近更新</span><strong class="card-date">${esc(formatDetailDate(item.updatedAt, true))}</strong></div>` : ''}
             <div class="info-item full">
               <span>具体描述</span>
               <strong class="info-desc">${esc(item.description || '无')}</strong>
