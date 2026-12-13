@@ -737,8 +737,8 @@ main {
 /* Cards & Deterministic Cover Gradients (CSP-safe without inline styles) */
 .cards {
   display: grid;
-  grid-template-columns: 1fr;
-  gap: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
 
 .opportunity {
@@ -747,7 +747,7 @@ main {
   flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: 12px;
   background: var(--surface);
   transition: transform 0.2s, border-color 0.2s, box-shadow 0.2s;
 }
@@ -822,14 +822,14 @@ main {
 
 .cover-company {
   position: absolute;
-  inset: 0 0 24px;
-  padding: 18px 20px 8px;
+  inset: 0 0 18px;
+  padding: 10px 10px 4px;
   display: grid;
   place-items: center;
   text-align: center;
-  font-size: clamp(20px, 2.6vw, 28px);
+  font-size: 15px;
   font-weight: 800;
-  line-height: 1.28;
+  line-height: 1.25;
   letter-spacing: -0.02em;
   overflow-wrap: anywhere;
   text-shadow: 0 3px 18px oklch(0.2 0.04 150 / 0.2);
@@ -837,12 +837,25 @@ main {
 
 .cover-word {
   position: absolute;
+  left: 10px;
+  bottom: 7px;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  opacity: 0.86;
+}
+
+.detail-poster .cover-company {
+  inset: 0 0 24px;
+  padding: 18px 20px 8px;
+  font-size: clamp(22px, 5vw, 28px);
+}
+
+.detail-poster .cover-word {
   left: 18px;
   bottom: 14px;
   font-size: 11px;
-  font-weight: 600;
   letter-spacing: 0.14em;
-  opacity: 0.88;
 }
 
 .cover img {
@@ -855,15 +868,15 @@ main {
   flex: 1;
   display: flex;
   flex-direction: column;
-  padding: 16px;
+  padding: 10px;
 }
 
 .card-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 10px;
+  gap: 4px;
+  margin-bottom: 8px;
 }
 
 .card-date {
@@ -871,9 +884,9 @@ main {
 }
 
 .bookmark-icon-btn {
-  width: 34px;
-  height: 34px;
-  margin: -4px -4px 0 0;
+  width: 28px;
+  height: 28px;
+  margin: -2px -2px 0 0;
   flex: none;
   display: grid;
   place-items: center;
@@ -896,8 +909,8 @@ main {
 }
 
 .bookmark-icon-btn svg {
-  width: 17px;
-  height: 17px;
+  width: 15px;
+  height: 15px;
 }
 
 .bookmark-icon-btn[aria-pressed="true"] .bookmark-shape,
@@ -917,15 +930,15 @@ main {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 4px 8px;
+  gap: 2px 6px;
 }
 
 .card-title {
   min-width: 0;
   margin: 0;
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 700;
-  line-height: 1.38;
+  line-height: 1.35;
   letter-spacing: -0.015em;
   overflow-wrap: anywhere;
 }
@@ -933,25 +946,25 @@ main {
 .card-role {
   min-width: 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
-  line-height: 1.4;
+  line-height: 1.35;
   overflow-wrap: anywhere;
 }
 
 .card-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 10px;
+  gap: 4px;
+  margin-bottom: 8px;
 }
 
 .meta-tag {
-  padding: 3px 8px;
-  border-radius: 6px;
+  padding: 2px 6px;
+  border-radius: 5px;
   background: var(--brand-soft);
   color: var(--brand);
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .meta-tag.status-active {
@@ -967,10 +980,10 @@ main {
 }
 
 .card-desc {
-  margin: 0 0 14px;
+  margin: 0 0 10px;
   color: oklch(0.4 0.02 155);
-  font-size: 13px;
-  line-height: 1.55;
+  font-size: 12px;
+  line-height: 1.5;
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -979,21 +992,22 @@ main {
 
 .code-stack {
   margin-top: auto;
-  padding-top: 12px;
+  padding-top: 9px;
   border-top: 1px solid var(--line);
   display: grid;
-  gap: 8px;
+  gap: 6px;
 }
 
 .code-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 6px;
 }
 
 .code-label {
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11px;
   flex: none;
 }
 
@@ -1001,8 +1015,8 @@ main {
   min-width: 0;
   flex: 1;
   overflow-wrap: anywhere;
-  font: 600 13px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
-  letter-spacing: 0.02em;
+  font: 600 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+  letter-spacing: 0.01em;
 }
 
 .code.is-url {
@@ -1010,7 +1024,7 @@ main {
   overflow: hidden;
   text-overflow: ellipsis;
   font-family: var(--font);
-  font-size: 12.5px;
+  font-size: 11.5px;
   letter-spacing: 0;
 }
 
@@ -1018,8 +1032,16 @@ main {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex: none;
+}
+
+.opportunity .copy-btn {
+  min-width: 0;
+  min-height: 28px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  font-size: 11px;
 }
 
 .copy-btn {
@@ -1080,16 +1102,23 @@ main {
 }
 
 .card-admin-bar {
-  margin-top: 10px;
-  padding-top: 10px;
+  margin-top: 8px;
+  padding-top: 8px;
   border-top: 1px dashed var(--line);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 3px;
 }
 
 .card-admin-bar .btn {
   flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  padding: 4px 2px;
+  font-size: 11px;
+  border-radius: 7px;
+  white-space: nowrap;
 }
 
 /* Empty & Loading States */
@@ -1487,6 +1516,110 @@ main {
 @media (min-width: 600px) {
   .cards {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .opportunity {
+    border-radius: var(--radius);
+  }
+  .cover-company {
+    inset: 0 0 24px;
+    padding: 18px 20px 8px;
+    font-size: clamp(20px, 2.6vw, 28px);
+    line-height: 1.28;
+  }
+  .cover-word {
+    left: 18px;
+    bottom: 14px;
+    font-size: 11px;
+    letter-spacing: 0.14em;
+  }
+  .card-body {
+    padding: 16px;
+  }
+  .card-head {
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .bookmark-icon-btn {
+    width: 34px;
+    height: 34px;
+    margin: -4px -4px 0 0;
+  }
+  .bookmark-icon-btn svg {
+    width: 17px;
+    height: 17px;
+  }
+  .card-titles {
+    gap: 4px 8px;
+  }
+  .card-title {
+    font-size: 18px;
+    line-height: 1.38;
+  }
+  .card-role {
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .card-meta {
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .meta-tag {
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 12px;
+  }
+  .card-desc {
+    margin: 0 0 14px;
+    font-size: 13px;
+    line-height: 1.55;
+  }
+  .code-stack {
+    padding-top: 12px;
+    gap: 8px;
+  }
+  .code-row {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+  .code-label {
+    font-size: 12px;
+  }
+  .code {
+    font-size: 13px;
+    line-height: 1.5;
+    letter-spacing: 0.02em;
+  }
+  .code.is-url {
+    font-size: 12.5px;
+  }
+  .code-actions {
+    gap: 6px;
+  }
+  .opportunity .copy-btn {
+    min-width: 56px;
+    min-height: 36px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+  }
+  .opportunity .code-actions .copy-btn {
+    min-width: 0;
+    padding-inline: 9px;
+  }
+  .opportunity .copy-btn.ghost {
+    min-width: 52px;
+  }
+  .card-admin-bar {
+    margin-top: 10px;
+    padding-top: 10px;
+    gap: 6px;
+  }
+  .card-admin-bar .btn {
+    min-height: 36px;
+    padding: 6px 11px;
+    font-size: 13px;
+    border-radius: 10px;
   }
   .form-grid.two-col {
     grid-template-columns: 1fr 1fr;
