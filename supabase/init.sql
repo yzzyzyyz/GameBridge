@@ -363,16 +363,17 @@ begin
     );
   end if;
 
-  -- 2) 拒绝携带任何 PostgREST URL 外层过滤/JSON投影/类型强转/排序/分页子句（如 ?or=...like.*\、?select=pgrst_scalar::int 或 ?limit=-1）：
-  --    仅截取外层 AS response_status 之后的 FROM (...) _postgrest_t 子句，避开前序 CTE 内部的参数解包语句
+  -- 2) 拒绝携带任何 PostgREST URL 外层过滤/JSON投影/非文本类型强转子句（如 ?or=...like.*\ 或 ?select=pgrst_scalar::int）：
+  --    仅截取外层 AS response_status 之后的 FROM (...) _postgrest_t 子句，放行 PostgREST 自身的 ::text/::json 与 LIMIT/OFFSET $n::bigint
   if strpos(lower(v_query), 'as response_status') > 0 then
     v_outer := coalesce(
       substring(split_part(lower(v_query), 'as response_status', 2) from '(?s)from\s*\(.*$'),
       ''
     );
     if v_outer <> '' and (
-         v_outer ~ '\m(where|order|limit|offset|like|ilike|similar)\M'
-         or v_outer ~ '(::|->>?|#>)'
+         v_outer ~ '\m(where|like|ilike|similar)\M'
+         or v_outer ~ '(->>?\s*''|#>)'
+         or v_outer ~* 'pgrst_scalar[^,)]*::\s*(int|integer|bigint|smallint|numeric|decimal|real|float|double|bool|boolean|uuid|date|time|interval|inet|cidr|macaddr|bytea|xml|money|bit|varbit|reg)'
        ) then
       return jsonb_build_object(
         'ok', false,
