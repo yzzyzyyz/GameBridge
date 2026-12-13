@@ -1608,7 +1608,7 @@
           <div class="card-head">
             <div class="card-titles">
               <h3 class="card-title">${esc(item.company)}</h3>
-              <p class="card-title">${esc(item.role)}</p>
+              <span class="card-role">${esc(item.role)}</span>
             </div>
             <button class="bookmark-icon-btn" type="button" data-bookmark="${esc(item.id)}" aria-pressed="${saved}" aria-label="${saved ? '取消收藏' : '收藏'}${esc(item.company)}${esc(item.role)}">${bookmarkSvg()}</button>
           </div>
